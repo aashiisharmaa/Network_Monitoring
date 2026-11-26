@@ -2,6 +2,9 @@ package com.network.monitoring.platform.security.config;
 
 import com.network.monitoring.identity.security.JwtAuthenticationFilter;
 import com.network.monitoring.licensing.security.LicenseGuardFilter;
+import com.network.monitoring.identity.repository.UserRepository;
+import com.network.monitoring.identity.service.RoleAuthorizationService;
+import com.network.monitoring.ingestion.repository.UploadHistoryRepository;
 import java.util.Arrays;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
@@ -29,7 +32,10 @@ public class SecurityConfig {
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http,
                                                    JwtAuthenticationFilter jwtAuthenticationFilter,
-                                                   LicenseGuardFilter licenseGuardFilter) throws Exception {
+                                                   LicenseGuardFilter licenseGuardFilter,
+                                                   RoleAuthorizationService authorization,
+                                                   UserRepository users,
+                                                   UploadHistoryRepository uploads) throws Exception {
         return http
                 .csrf(AbstractHttpConfigurer::disable)
                 .cors(Customizer.withDefaults())
@@ -55,6 +61,7 @@ public class SecurityConfig {
                                 "/api/v1/companies").permitAll()
                         .anyRequest().authenticated())
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterAfter(new KpiFileAccessFilter(authorization, users, uploads), JwtAuthenticationFilter.class)
                 .addFilterAfter(licenseGuardFilter, JwtAuthenticationFilter.class)
                 .build();
     }

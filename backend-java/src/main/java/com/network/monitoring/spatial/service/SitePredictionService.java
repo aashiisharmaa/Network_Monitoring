@@ -113,6 +113,10 @@ public class SitePredictionService {
         response.put("fileId", fileId);
         response.put("site", site == null || site.isBlank() ? "ALL" : site);
         response.put("count", items.size());
+        response.put("totalCount", recommendations.size());
+        response.put("truncated", recommendations.size() > items.size());
+        response.put("method", "KPI-based rule screening");
+        response.put("context", "Selected KPI upload only; site and alarm inputs are not pinned.");
         response.put("data", items);
         return response;
     }
@@ -218,7 +222,7 @@ public class SitePredictionService {
         ensurePredictionTable();
         String sql = "SELECT `payloadJson` FROM `site_prediction_results` WHERE `fileId` = ? ORDER BY `rankOrder` ASC, `score` DESC, `id` ASC";
         List<Map<String, Object>> payloads = jdbcTemplate.query(sql, (rs, rowNum) -> readJsonMap(rs.getString("payloadJson")), fileId);
-        if (!payloads.isEmpty() && payloads.stream().noneMatch(payload -> payload.containsKey("neighborCandidates"))) {
+        if (!payloads.isEmpty() && payloads.stream().anyMatch(payload -> !"kpi-only-v2".equals(payload.get("calculationVersion")))) {
             jdbcTemplate.update("DELETE FROM `site_prediction_results` WHERE `fileId` = ?", fileId);
             return List.of();
         }
@@ -282,9 +286,9 @@ public class SitePredictionService {
 
     private List<Recommendation> buildRecommendations(Long fileId) {
         List<Map<String, Object>> records = records(fileId);
-        MasterContext masterContext = masterContext();
-        AlarmContext alarmContext = alarmContext();
-        return buildRecommendations(records, masterContext, alarmContext);
+        // The current API does not pin a site or alarm dataset. Do not join global
+        // context that may belong to another company or a different upload.
+        return buildRecommendations(records, new MasterContext(), new AlarmContext());
     }
 
     public Map<String, Object> predictKpiSnapshot(List<Map<String, Object>> records, int limit) {
@@ -338,7 +342,7 @@ public class SitePredictionService {
 
         recommendations.sort(Comparator
                 .comparingInt(Recommendation::priority).reversed()
-                .thenComparing(Recommendation::score).reversed()
+                .thenComparing(Comparator.comparingInt(Recommendation::score).reversed())
                 .thenComparing(Recommendation::site, String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(Recommendation::cellName, String.CASE_INSENSITIVE_ORDER));
         return recommendations;
@@ -427,7 +431,8 @@ public class SitePredictionService {
             action = "Resolve related alarm/fault context before applying load-balancing changes.";
         } else if (prb >= 70 && offloadTarget != null) {
             actionCode = "LOAD_BALANCE";
-            action = "Shift traffic from " + cell.cellName + " to lower loaded layer/cell " + offloadTarget.cellName + ".";
+            action = "Review whether " + offloadTarget.cellName + " can accept traffic from " + cell.cellName
+                    + "; verify configuration, coverage and current conditions before making changes.";
             reasons.add("A lower-loaded candidate exists in the same site.");
             evidences.add("Target " + offloadTarget.cellName + " PRB avg " + round(offloadTarget.avg(Category.PRB)));
             score += 20;
@@ -450,7 +455,7 @@ public class SitePredictionService {
             actionCode = "OBSERVE";
             action = "No strong LB action required. Keep this cell under observation.";
             if (reasons.isEmpty()) {
-                reasons.add("KPI indicators are within normal operating range.");
+                reasons.add("No configured rule was triggered by the available KPI data; this is not a health assessment.");
             }
         }
 
@@ -957,6 +962,9 @@ public class SitePredictionService {
 
         private Map<String, Object> toPayload() {
             Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("calculationVersion", "kpi-only-v2");
+            payload.put("limitations", List.of("KPI-based screening only; site and alarm context are not included.",
+                    "Rules are indicative and are not validated future-outcome probabilities."));
             payload.put("site", site);
             payload.put("cellName", cellName);
             payload.put("band", band);
