@@ -83,8 +83,8 @@ public class AuthController {
         userPayload.put("id", user.getId());
         userPayload.put("email", user.getEmail());
         userPayload.put("companyId", user.getCompanyId());
-        userPayload.put("role", user.getRole() == null || user.getRole().isBlank() ? "SUPER_ADMIN" : user.getRole());
-        userPayload.put("status", user.getStatus() == null || user.getStatus().isBlank() ? "ACTIVE" : user.getStatus());
+        userPayload.put("role", user.getRole() == null || user.getRole().isBlank() ? "UNASSIGNED" : user.getRole());
+        userPayload.put("status", user.getStatus() == null || user.getStatus().isBlank() ? "UNASSIGNED" : user.getStatus());
         data.put("user", userPayload);
 
         Map<String, Object> response = new LinkedHashMap<>();

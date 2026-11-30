@@ -1,6 +1,10 @@
 package com.network.monitoring.ingestion.service;
 
 import com.network.monitoring.platform.jobs.exception.JobCapacityException;
+import com.network.monitoring.identity.entity.User;
+import com.network.monitoring.identity.repository.UserRepository;
+import com.network.monitoring.identity.service.RoleAuthorizationService;
+import java.util.Optional;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -122,7 +126,12 @@ class UploadJobServiceTest {
             });
             ObjectProvider<UploadJobService> provider = mock(ObjectProvider.class);
             when(provider.getObject()).thenReturn(worker);
-            service = new UploadJobService(jdbc, upload, provider, directory.toString(), 30);
+            var authorization = mock(RoleAuthorizationService.class);
+            var users = mock(UserRepository.class);
+            var admin = new User(); admin.setId(1L); admin.setRole("SUPER_ADMIN"); admin.setStatus("ACTIVE");
+            when(authorization.currentUserId()).thenReturn(1L);
+            when(users.findById(1L)).thenReturn(Optional.of(admin));
+            service = new UploadJobService(jdbc, upload, provider, authorization, users, directory.toString(), 30);
         }
 
         void start(MockMultipartFile file) throws IOException {

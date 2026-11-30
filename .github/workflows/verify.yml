@@ -1,0 +1,126 @@
+name: Verify application
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Java backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: backend-java/pom.xml
+      - name: Run backend tests
+        working-directory: backend-java
+        run: mvn -B test
+      - name: Test data validation utilities
+        run: |
+          python3 scripts/test_reconcile_site_kpi.py
+          python3 scripts/test_evaluate_prediction_outcomes.py
+          python3 scripts/test_benchmark_backend.py
+      - name: Preserve test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-reports
+          path: backend-java/target/surefire-reports/*.xml
+          if-no-files-found: ignore
+
+  python-analysis:
+    name: Python analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: python service/requirements.txt
+      - name: Install analysis dependencies
+        run: python -m pip install -r 'python service/requirements.txt'
+      - name: Test TA readiness
+        run: |
+          python scripts/test_lb_ta_readiness.py
+          python scripts/test_draft_alarm_catalogue.py
+          python scripts/test_prepare_kpi_threshold_review.py
+
+  mysql-integration:
+    name: Disposable MySQL integration
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 13316:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=12
+    env:
+      ALARM_CONFIG_TEST_DB_URL: jdbc:mysql://127.0.0.1:13316/alarm_config_test?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+      KPI_TEST_DB_URL: jdbc:mysql://127.0.0.1:13316/kpi_project_test?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+      KPI_TEST_DB_USER: root
+      KPI_TEST_DB_PASSWORD: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: backend-java/pom.xml
+      - name: Create isolated test databases
+        run: docker exec ${{ job.services.mysql.id }} mysql -uroot -e "CREATE DATABASE alarm_config_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE DATABASE kpi_project_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+      - name: Bootstrap project test schema
+        working-directory: backend-java
+        run: mvn -B -Dproject.fixture.bootstrap=true -Dtest=IsolatedProjectDatabaseTest test
+      - name: Run database-backed suite
+        working-directory: backend-java
+        run: mvn -B test
+      - name: Preserve test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mysql-test-reports
+          path: backend-java/target/surefire-reports/*.xml
+          if-no-files-found: ignore
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.FRONTEND_READ_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Lint
+        working-directory: frontend
+        run: npm run lint
+      - name: Test frontend and prediction display
+        working-directory: frontend
+        run: |
+          npm run test:frontend
+          node --test src/features/map/utils/predictionDisplay.test.mjs src/features/map/utils/analysisRunConfig.test.mjs src/features/map/utils/predictionOrigin.test.mjs src/features/map/utils/uploadedAlarmMatch.test.mjs src/features/uploads/uploadType.test.mjs
+      - name: Build
+        working-directory: frontend
+        run: npm run build

@@ -13,6 +13,11 @@ spec.loader.exec_module(benchmark)
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == '/redirect':
+            self.send_response(302)
+            self.send_header('Location', '/ok')
+            self.end_headers()
+            return
         status, body = {
             "/ok": (200, b'{"success":true,"private":"do-not-store"}'),
             "/app-error": (200, b'{"success":false}'),
@@ -63,6 +68,21 @@ class BenchmarkTests(unittest.TestCase):
         summary = benchmark.summarize([unauthorized, html])
         self.assertEqual(summary["failed"], 2)
         self.assertIsNone(summary["p95_ms"])
+
+    def test_redirects_are_not_followed_with_credentials(self):
+        sample = benchmark.measure(self.origin + '/redirect', 'secret-test-token', 2)
+        self.assertEqual(sample['status'], 302)
+        self.assertEqual(sample['error'], 'http_error')
+        self.assertNotIn('secret-test-token', json.dumps(sample))
+
+    def test_oversized_response_is_failure(self):
+        limit = benchmark.MAX_RESPONSE_BYTES
+        try:
+            benchmark.MAX_RESPONSE_BYTES = 8
+            sample = benchmark.measure(self.origin + '/ok', '', 2)
+            self.assertEqual(sample['error'], 'response_too_large')
+        finally:
+            benchmark.MAX_RESPONSE_BYTES = limit
 
     def test_percentile_uses_only_successful_requests(self):
         samples = [{"elapsed_ms": n, "status": 200, "error": None, "bytes": 100}

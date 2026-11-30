@@ -9,7 +9,14 @@ import com.network.monitoring.kpi.service.KpiDynamicDataService;
 import com.network.monitoring.spatial.entity.SiteData;
 import com.network.monitoring.spatial.repository.SiteDataRepository;
 import java.sql.Timestamp;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.time.LocalDateTime;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -28,6 +35,7 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class SitePredictionService {
+    private static final String CALCULATION_VERSION = "kpi-only-v3";
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
@@ -98,23 +106,101 @@ public class SitePredictionService {
         return response;
     }
 
-    public Map<String, Object> recommendations(Long fileId, String site, Integer limit) {
+    public Map<String, Object> readiness(Long fileId) {
+        if (fileId == null || fileId <= 0) throw new IllegalArgumentException("fileId is required.");
+        Map<String, Object> profile = jdbcTemplate.queryForMap("""
+                SELECT COUNT(*) AS rowCount,
+                       COUNT(DISTINCT NULLIF(TRIM(cellName), '')) AS cellCount,
+                       COALESCE(SUM(CASE WHEN cellName IS NULL OR TRIM(cellName) = '' THEN 1 ELSE 0 END), 0) AS missingCellRows,
+                       COALESCE(SUM(CASE WHEN dateValue IS NULL OR TRIM(dateValue) = '' THEN 1 ELSE 0 END), 0) AS missingDateRows,
+                       COALESCE(SUM(CASE WHEN TRIM(dateValue) REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN 1 ELSE 0 END), 0) AS dateOnlyRows,
+                       COALESCE(SUM(CASE WHEN TRIM(dateValue) REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]{1,9})?)?([Zz]|[+-][0-9]{2}:?[0-9]{2})?$' THEN 1 ELSE 0 END), 0) AS timestampFormatRows,
+                       COALESCE(SUM(CASE WHEN dateValue IS NOT NULL AND TRIM(dateValue) <> ''
+                           AND TRIM(dateValue) NOT REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+                           AND TRIM(dateValue) NOT REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]{1,9})?)?([Zz]|[+-][0-9]{2}:?[0-9]{2})?$'
+                           THEN 1 ELSE 0 END), 0) AS otherDateFormatRows,
+                       COALESCE(SUM(CASE WHEN JSON_VALID(dimensionsJson) THEN
+                           CASE WHEN dateValue REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+                                AND CHAR_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(dimensionsJson, '$.date'))) > 10
+                           THEN 1 ELSE 0 END ELSE 0 END), 0) AS timePrecisionMismatchRows,
+                       MIN(CASE WHEN dateValue REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN SUBSTRING(dateValue, 1, 10) END) AS firstObservedDate,
+                       MAX(CASE WHEN dateValue REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN SUBSTRING(dateValue, 1, 10) END) AS lastObservedDate
+                FROM kpidynamicdata WHERE fileId = ?
+                """, fileId);
+        Integer metrics = jdbcTemplate.queryForObject(
+                "SELECT COUNT(DISTINCT metricKey) FROM kpi_metric_values WHERE fileId = ? AND metricValue IS NOT NULL",
+                Integer.class, fileId);
+        Map<String, Object> result = new LinkedHashMap<>(profile);
+        // Bound the distinct-string validation to prevent unbounded memory use on large uploads.
+        List<String> dates = jdbcTemplate.queryForList("""
+                SELECT DISTINCT dateValue FROM kpidynamicdata
+                WHERE fileId = ? AND dateValue IS NOT NULL AND TRIM(dateValue) <> '' LIMIT 5001
+                """, String.class, fileId);
+        boolean sampled = dates.size() > 5000;
+        List<String> checked = dates.subList(0, Math.min(dates.size(), 5000));
+        result.put("dateValuesChecked", checked.size());
+        result.put("invalidDateValues", checked.stream().filter(value -> !validCalendarDate(value)).count());
+        result.put("dateValidationSampled", sampled);
+        result.put("fileId", fileId);
+        result.put("numericMetricCount", metrics == null ? 0 : metrics);
+        result.put("limitations", "Database profile only; date validation is bounded to 5000 distinct strings and does not prove complete coverage or timezone correctness. Units and customer thresholds require review. TA input is checked during analysis.");
+        return result;
+    }
+
+    static boolean validCalendarDate(String value) {
+        if (value == null || value.isBlank()) return false;
+        String candidate = value.trim();
+        try {
+            if (candidate.matches("\\d{4}-\\d{2}-\\d{2}")) {
+                return LocalDate.parse(candidate, DateTimeFormatter.ISO_LOCAL_DATE).getYear() > 0;
+            }
+            candidate = candidate.replace(' ', 'T');
+            if (candidate.endsWith("z")) candidate = candidate.substring(0, candidate.length() - 1) + "Z";
+            candidate = candidate.replaceFirst("([+-]\\d{2})(\\d{2})$", "$1:$2");
+            return LocalDate.from(DateTimeFormatter.ISO_DATE_TIME.parse(candidate)).getYear() > 0;
+        } catch (DateTimeParseException ex) {
+            return false;
+        }
+    }
+
+    public Map<String, Object> recommendations(Long fileId, String site, Integer limit, Integer offset) {
         int safeLimit = limit == null ? 50 : Math.max(1, Math.min(limit, 200));
+        int safeOffset = offset == null ? 0 : Math.max(0, offset);
         List<Recommendation> recommendations = recommendationsFor(fileId, site);
         List<Map<String, Object>> items = recommendations.stream()
+                .skip(safeOffset)
                 .limit(safeLimit)
                 .map(Recommendation::toPayload)
                 .toList();
         for (int index = 0; index < items.size(); index++) {
-            items.get(index).put("rank", index + 1);
+            items.get(index).put("rank", safeOffset + index + 1);
         }
 
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("fileId", fileId);
         response.put("site", site == null || site.isBlank() ? "ALL" : site);
         response.put("count", items.size());
+        response.put("totalCount", recommendations.size());
+        response.put("offset", safeOffset);
+        response.put("revision", recommendationRevision(recommendations));
+        response.put("truncated", (long) safeOffset + items.size() < recommendations.size());
+        response.put("method", "KPI-based rule screening");
+        response.put("context", "Selected KPI upload only; site and alarm inputs are not pinned.");
         response.put("data", items);
         return response;
+    }
+
+    private String recommendationRevision(List<Recommendation> recommendations) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            for (Recommendation item : recommendations) {
+                digest.update(writeJson(item.toPayload()).getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) '\n');
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 is unavailable", ex);
+        }
     }
 
     private List<Recommendation> recommendationsFor(Long fileId, String requestedSite) {
@@ -218,7 +304,7 @@ public class SitePredictionService {
         ensurePredictionTable();
         String sql = "SELECT `payloadJson` FROM `site_prediction_results` WHERE `fileId` = ? ORDER BY `rankOrder` ASC, `score` DESC, `id` ASC";
         List<Map<String, Object>> payloads = jdbcTemplate.query(sql, (rs, rowNum) -> readJsonMap(rs.getString("payloadJson")), fileId);
-        if (!payloads.isEmpty() && payloads.stream().noneMatch(payload -> payload.containsKey("neighborCandidates"))) {
+        if (!payloads.isEmpty() && payloads.stream().anyMatch(payload -> !CALCULATION_VERSION.equals(payload.get("calculationVersion")))) {
             jdbcTemplate.update("DELETE FROM `site_prediction_results` WHERE `fileId` = ?", fileId);
             return List.of();
         }
@@ -282,9 +368,9 @@ public class SitePredictionService {
 
     private List<Recommendation> buildRecommendations(Long fileId) {
         List<Map<String, Object>> records = records(fileId);
-        MasterContext masterContext = masterContext();
-        AlarmContext alarmContext = alarmContext();
-        return buildRecommendations(records, masterContext, alarmContext);
+        // The current API does not pin a site or alarm dataset. Do not join global
+        // context that may belong to another company or a different upload.
+        return buildRecommendations(records, new MasterContext(), new AlarmContext());
     }
 
     public Map<String, Object> predictKpiSnapshot(List<Map<String, Object>> records, int limit) {
@@ -338,7 +424,7 @@ public class SitePredictionService {
 
         recommendations.sort(Comparator
                 .comparingInt(Recommendation::priority).reversed()
-                .thenComparing(Recommendation::score).reversed()
+                .thenComparing(Comparator.comparingInt(Recommendation::score).reversed())
                 .thenComparing(Recommendation::site, String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(Recommendation::cellName, String.CASE_INSENSITIVE_ORDER));
         return recommendations;
@@ -364,43 +450,43 @@ public class SitePredictionService {
         if (prb >= 80) {
             score += 35;
             reasons.add("High DL/UL PRB utilization indicates congestion.");
-            evidences.add("PRB avg " + round(prb));
+            evidences.add("PRB avg " + round(prb) + "; indicative screening rule >= 80");
         } else if (prb >= 65) {
             score += 20;
             reasons.add("PRB utilization is nearing busy-hour risk.");
-            evidences.add("PRB avg " + round(prb));
+            evidences.add("PRB avg " + round(prb) + "; indicative screening rule >= 65 and < 80");
         }
 
         if (dlThroughput > 0 && dlThroughput < 5) {
             score += 25;
             reasons.add("Low DL throughput suggests user experience degradation.");
-            evidences.add("DL throughput avg " + round(dlThroughput));
+            evidences.add("DL throughput avg " + round(dlThroughput) + "; indicative screening rule > 0 and < 5");
         }
 
         if (sinr > 0 && sinr < 6) {
             score += 18;
             reasons.add("Low SINR points to interference or radio quality issues.");
-            evidences.add("SINR avg " + round(sinr));
+            evidences.add("SINR avg " + round(sinr) + "; indicative screening rule > 0 and < 6");
         }
 
         if (rsrpPoor >= 35 || distance >= 1.5) {
             score += 16;
             reasons.add("Coverage indicators show weak or far-user dominance.");
-            if (rsrpPoor >= 35) evidences.add("Poor RSRP sample avg " + round(rsrpPoor));
-            if (distance >= 1.5) evidences.add("UE distance avg " + round(distance));
+            if (rsrpPoor >= 35) evidences.add("Poor RSRP sample avg " + round(rsrpPoor) + "; indicative screening rule >= 35");
+            if (distance >= 1.5) evidences.add("UE distance avg " + round(distance) + "; indicative screening rule >= 1.5");
         }
 
         if (packetLoss >= 0.3 || dropRate >= 1.0) {
             score += 18;
             reasons.add("Packet loss/drop rate indicates service quality risk.");
-            if (packetLoss >= 0.3) evidences.add("Packet loss avg " + round(packetLoss));
-            if (dropRate >= 1.0) evidences.add("Drop rate avg " + round(dropRate));
+            if (packetLoss >= 0.3) evidences.add("Packet loss avg " + round(packetLoss) + "; indicative screening rule >= 0.3");
+            if (dropRate >= 1.0) evidences.add("Drop rate avg " + round(dropRate) + "; indicative screening rule >= 1.0");
         }
 
         if (availability > 0 && availability < 97) {
             score += 18;
             reasons.add("Availability is below normal target.");
-            evidences.add("Availability avg " + round(availability));
+            evidences.add("Availability avg " + round(availability) + "; indicative screening rule > 0 and < 97");
         }
 
         if (cell.alarmCount > 0) {
@@ -427,7 +513,8 @@ public class SitePredictionService {
             action = "Resolve related alarm/fault context before applying load-balancing changes.";
         } else if (prb >= 70 && offloadTarget != null) {
             actionCode = "LOAD_BALANCE";
-            action = "Shift traffic from " + cell.cellName + " to lower loaded layer/cell " + offloadTarget.cellName + ".";
+            action = "Review whether " + offloadTarget.cellName + " can accept traffic from " + cell.cellName
+                    + "; verify configuration, coverage and current conditions before making changes.";
             reasons.add("A lower-loaded candidate exists in the same site.");
             evidences.add("Target " + offloadTarget.cellName + " PRB avg " + round(offloadTarget.avg(Category.PRB)));
             score += 20;
@@ -450,7 +537,7 @@ public class SitePredictionService {
             actionCode = "OBSERVE";
             action = "No strong LB action required. Keep this cell under observation.";
             if (reasons.isEmpty()) {
-                reasons.add("KPI indicators are within normal operating range.");
+                reasons.add("No configured rule was triggered by the available KPI data; this is not a health assessment.");
             }
         }
 
@@ -957,6 +1044,9 @@ public class SitePredictionService {
 
         private Map<String, Object> toPayload() {
             Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("calculationVersion", CALCULATION_VERSION);
+            payload.put("limitations", List.of("KPI-based screening only; site and alarm context are not included.",
+                    "Rules are indicative and are not validated future-outcome probabilities."));
             payload.put("site", site);
             payload.put("cellName", cellName);
             payload.put("band", band);
@@ -1050,7 +1140,7 @@ public class SitePredictionService {
                     signal.action = "Review load balancing or carrier/layer offload for this congested cell.";
                     signal.reason = "Dynamic KPI classification found load/congestion pressure.";
                     signal.score = avg >= 85 || max >= 95 ? 35 : 24;
-                    signal.evidence.add(metricName + " avg " + round(avg));
+                    signal.evidence.add(metricName + " avg " + round(avg) + ", max " + round(max) + "; indicative rule avg >= 70 or max >= 85");
                 }
             } else if (containsAny(key, "drop", "dcr", "loss", "fail", "failure", "blocked", "unavailable")) {
                 if (avg >= 1 || max >= 2) {
@@ -1058,7 +1148,7 @@ public class SitePredictionService {
                     signal.action = "Investigate drop, failure, loss, and service quality causes before optimization.";
                     signal.reason = "Dynamic KPI classification found quality degradation.";
                     signal.score = avg >= 3 || max >= 5 ? 35 : 24;
-                    signal.evidence.add(metricName + " avg " + round(avg));
+                    signal.evidence.add(metricName + " avg " + round(avg) + ", max " + round(max) + "; indicative rule avg >= 1 or max >= 2");
                 }
             } else if (containsAny(key, "success", "accessibility", "retainability", "rna", "availability")) {
                 if (avg > 0 && avg < 98) {
@@ -1066,7 +1156,7 @@ public class SitePredictionService {
                     signal.action = "Investigate success-rate or availability degradation for this cell.";
                     signal.reason = "Dynamic KPI classification found below-target quality/availability.";
                     signal.score = avg < 95 ? 35 : 24;
-                    signal.evidence.add(metricName + " avg " + round(avg));
+                    signal.evidence.add(metricName + " avg " + round(avg) + "; indicative rule > 0 and < 98");
                 }
             } else if (containsAny(key, "rsrp", "rsrq", "sinr", "distance", "uedistance", "ta", "timingadvance", "coverage")) {
                 boolean weakNegativeSignal = (key.contains("rsrp") || key.contains("rsrq")) && avg < -105;
@@ -1078,7 +1168,10 @@ public class SitePredictionService {
                     signal.action = "Check antenna, coverage, interference, overshooting, and neighbor conditions.";
                     signal.reason = "Dynamic KPI classification found coverage or radio-quality risk.";
                     signal.score = (weakNegativeSignal || poorShare || avg >= 1.5) ? 32 : 22;
-                    signal.evidence.add(metricName + " avg " + round(avg));
+                    if (weakNegativeSignal) signal.evidence.add(metricName + " avg " + round(avg) + "; indicative RSRP/RSRQ rule < -105");
+                    if (poorSinr) signal.evidence.add(metricName + " avg " + round(avg) + "; indicative SINR rule > 0 and < 8");
+                    if (farUsers) signal.evidence.add(metricName + " avg " + round(avg) + "; indicative distance/TA rule >= 1");
+                    if (poorShare) signal.evidence.add(metricName + " avg " + round(avg) + "; indicative poor-share rule >= 20");
                 }
             } else if (containsAny(key, "traffic", "volume", "user", "connected", "throughput", "thp", "data")) {
                 boolean highDemand = avg >= 30 || max >= 50;
@@ -1090,7 +1183,8 @@ public class SitePredictionService {
                             : "Review capacity expansion, carrier split, or layer balancing for this demand hotspot.";
                     signal.reason = "Dynamic KPI classification found capacity or user-experience pressure.";
                     signal.score = poorThroughput || avg >= 50 ? 30 : 20;
-                    signal.evidence.add(metricName + " avg " + round(avg));
+                    if (highDemand) signal.evidence.add(metricName + " avg " + round(avg) + ", max " + round(max) + "; indicative demand rule avg >= 30 or max >= 50");
+                    if (poorThroughput) signal.evidence.add(metricName + " avg " + round(avg) + "; indicative throughput rule > 0 and < 5");
                 }
             }
             return signal;

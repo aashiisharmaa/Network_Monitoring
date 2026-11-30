@@ -1136,6 +1136,11 @@ def _parse_args() -> argparse.Namespace:
     lb_parser.add_argument("--json-out", required=False, help="Write response JSON to file")
     lb_parser.add_argument("--output", required=False, help="Write recommendation output to .xlsx or .csv")
 
+    ta_preview_parser = sub.add_parser("preview-lb-ta", help="Validate TA input and count exact KPI matches")
+    ta_preview_parser.add_argument("--kpi-input", required=True)
+    ta_preview_parser.add_argument("--ta-input", required=True)
+    ta_preview_parser.add_argument("--json-out", required=True)
+
     lb_strategy_parser = sub.add_parser("run-lb-layer-strategy", help="Build load-balancing layer strategy setup output")
     lb_strategy_parser.add_argument("--config", required=True, help="Path to LB layer strategy config JSON")
     lb_strategy_parser.add_argument("--json-out", required=False, help="Write response JSON to file")
@@ -1180,6 +1185,10 @@ def main() -> int:
     if args.command == "list-presets":
         for name in list_presets():
             print(name)
+        return 0
+
+    if args.command == "preview-lb-ta":
+        lb_service.write_json(args.json_out, lb_service.preview_ta(args.kpi_input, args.ta_input))
         return 0
 
     if args.command == "run-lb-wcf":

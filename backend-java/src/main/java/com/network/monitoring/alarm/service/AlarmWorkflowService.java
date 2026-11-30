@@ -28,6 +28,7 @@ import static com.network.monitoring.alarm.support.AlarmValues.*;
 @Service
 public class AlarmWorkflowService {
     public static final String ADAPTER_VERSION="oss-snapshot-v2";
+    public static final String SOURCE_ROWS_VERSION="oss-source-rows-v1";
     private final JdbcTemplate jdbc;
     private final AlarmTenantAccess access;
     private final AlarmConfigurationRepository master;
@@ -52,23 +53,30 @@ public class AlarmWorkflowService {
     public long authorize(long company, boolean write) { return access.require(company, write); }
 
     public Map<String, Object> submit(long company, long feedId, String snapshotAt, MultipartFile file) {
+        return submit(company, feedId, snapshotAt, file, null);
+    }
+    public Map<String, Object> submit(long company, long feedId, String snapshotAt, MultipartFile file, String identityMode) {
         long actor = access.require(company, true);
-        return stage(company, feedId, snapshotAt, file, actor, null);
+        return stage(company, feedId, snapshotAt, file, actor, null, identityMode);
     }
     public Map<String,Object> replace(long company,long runId,MultipartFile file) {
+        return replace(company, runId, file, null);
+    }
+    public Map<String,Object> replace(long company,long runId,MultipartFile file,String identityMode) {
         long actor=access.require(company,true);var previous=runInternal(company,runId);
-        return stage(company,number(previous,"feed_id"),jdbcInstant(previous.get("snapshot_at")).toString(),file,actor,runId);
+        return stage(company,number(previous,"feed_id"),jdbcInstant(previous.get("snapshot_at")).toString(),file,actor,runId,identityMode);
     }
     public Map<String, Object> submitWatched(long company, long feedId, String snapshotAt, MultipartFile file, long actor) {
         if (jdbc.queryForObject("SELECT COUNT(*) FROM `user` WHERE id=? AND status='ACTIVE' AND (role='SUPER_ADMIN' OR (role='ADMIN' AND company_id=?))", Integer.class, actor, company) != 1)
             throw new AlarmConfigurationException(403, "AUTOMATION_ACTOR_INACTIVE", "Automation configuration owner is no longer authorized.");
-        return stage(company, feedId, snapshotAt, file, actor, null);
+        return stage(company, feedId, snapshotAt, file, actor, null, null);
     }
-    private Map<String, Object> stage(long company, long feedId, String snapshotAt, MultipartFile file, long actor, Long replacement) {
+    private Map<String, Object> stage(long company, long feedId, String snapshotAt, MultipartFile file, long actor, Long replacement, String identityMode) {
+        if (identityMode != null && !identityMode.isBlank() && !identityMode.equals("SOURCE_ROWS")) throw invalid("Unknown alarm identity mode.");
         if(!stagingSlots.tryAcquire()) throw new AlarmConfigurationException(503,"ALARM_STAGING_BUSY","Source staging is busy; retry shortly.");
-        try{return stageFile(company,feedId,snapshotAt,file,actor,replacement);}finally{stagingSlots.release();}
+        try{return stageFile(company,feedId,snapshotAt,file,actor,replacement,identityMode);}finally{stagingSlots.release();}
     }
-    private Map<String, Object> stageFile(long company,long feedId,String snapshotAt,MultipartFile file,long actor,Long replacement) {
+    private Map<String, Object> stageFile(long company,long feedId,String snapshotAt,MultipartFile file,long actor,Long replacement,String identityMode) {
         if (!enabled) throw new AlarmConfigurationException(503, "ALARM_WORKFLOW_DISABLED", "Apply migrations 008/009 and enable ALARM_WORKFLOW_ENABLED before importing.");
         Instant asOf = instant(snapshotAt);
         if (asOf.getNano() != 0 || asOf.isAfter(Instant.now().plusSeconds(300))) throw invalid("Snapshot time must use whole seconds and cannot be in the future.");
@@ -98,7 +106,7 @@ public class AlarmWorkflowService {
                 if (!feed.active()) throw conflict("Activate the reviewed source-feed profile before importing.");
                 if (!feed.dumpType().equals("SNAPSHOT")) throw invalid("DELTA profiles require an OEM event/clear adapter. This importer accepts SNAPSHOT state dumps only; changes must not be misreported as complete state.");
                 if (!safeFilename.toLowerCase(Locale.ROOT).endsWith("." + feed.fileFormat().toLowerCase(Locale.ROOT))) throw invalid("File extension does not match the feed profile.");
-                Frozen config = freeze(company, feed);
+                Frozen config = freeze(company, feed, "SOURCE_ROWS".equals(identityMode));
                 long id = insert("INSERT INTO alarm_ingestion_runs(company_id,feed_id,snapshot_at,revision,supersedes_id,checksum,source_key,file_name,config_json,created_by) VALUES (?,?,?,?,?,?,?,?,?,?)",
                         company, feedId, timestamp(asOf), revision, replacement, checksum, sourceKey, safeFilename, encode(config), actor);
                 retained[0] = true;
@@ -111,7 +119,7 @@ public class AlarmWorkflowService {
         }
     }
 
-    private Frozen freeze(long company, Feed feed) {
+    private Frozen freeze(long company, Feed feed, boolean sourceRows) {
         Map<Long, Zone> zones = new HashMap<>();
         for (var zone : bounded("SELECT * FROM alarm_zones WHERE company_id=? LIMIT 2001", company, 2000))
             zones.put(number(zone, "id"), new Zone(number(zone, "id"), company, string(zone, "code"), string(zone, "name"), bool(zone, "active"), 1));
@@ -127,7 +135,7 @@ public class AlarmWorkflowService {
             if (scope != null) aliases.put(string(alias, "alias_key"), scope);
         }
         var automation = jdbc.queryForList("SELECT settings_json FROM alarm_automation_settings WHERE company_id=?", company);
-        return new Frozen(feed, Map.copyOf(aliases), definitions.snapshotCatalogs(company), definitions.snapshotSites(company, feed.id()), automation.isEmpty() ? "" : string(automation.get(0), "settings_json"),ADAPTER_VERSION);
+        return new Frozen(feed, Map.copyOf(aliases), definitions.snapshotCatalogs(company), definitions.snapshotSites(company, feed.id()), automation.isEmpty() ? "" : string(automation.get(0), "settings_json"),sourceRows ? SOURCE_ROWS_VERSION : ADAPTER_VERSION);
     }
 
     public List<Map<String, Object>> runs(long company, int limit) {
@@ -160,7 +168,7 @@ public class AlarmWorkflowService {
             var run = jdbc.queryForMap("SELECT * FROM alarm_ingestion_runs WHERE id=? AND lease_token=?", id, token);
             long company = number(run, "company_id");
             Frozen config = json.readValue(string(run, "config_json"), Frozen.class);
-            if(!Set.of("oss-snapshot-v1",ADAPTER_VERSION).contains(config.adapterVersion())) throw invalid("Saved adapter version is not supported by this build. Use its matching adapter or explicitly replace the failed revision.");
+            if(!Set.of("oss-snapshot-v1",ADAPTER_VERSION,SOURCE_ROWS_VERSION).contains(config.adapterVersion())) throw invalid("Saved adapter version is not supported by this build. Use its matching adapter or explicitly replace the failed revision.");
             byte[] bytes = sources.readVerified(string(run, "source_key"), string(run, "checksum"));
             var parsed = parser.parse(new AlarmMemoryFile(string(run, "file_name"), bytes), config.feed().sheet(),
                     config.feed().oem().equals("MIXED") ? null : config.feed().oem(), config.feed().technology(), config.feed().sourceTimezone(), !config.adapterVersion().equals("oss-snapshot-v1"));
@@ -186,7 +194,8 @@ public class AlarmWorkflowService {
         var currentFeed=jdbc.queryForList("SELECT active FROM alarm_source_feed_profiles WHERE company_id=? AND id=? FOR UPDATE", company, config.feed().id());
         if(currentFeed.isEmpty()||!bool(currentFeed.get(0),"active")) throw conflict("Source feed is inactive; reactivate it before retrying.");
         if (jdbc.queryForObject("SELECT COUNT(*) FROM companies WHERE id=? AND status='ACTIVE'", Integer.class, company) != 1) throw conflict("Company is inactive.");
-        var previousRuns = jdbc.queryForList("SELECT id FROM alarm_ingestion_runs WHERE company_id=? AND feed_id=? AND status='SUCCEEDED' AND snapshot_at<? ORDER BY snapshot_at DESC LIMIT 1", company, config.feed().id(), timestamp(asOf));
+        boolean sourceRows = SOURCE_ROWS_VERSION.equals(config.adapterVersion());
+        var previousRuns = sourceRows ? List.<Map<String,Object>>of() : jdbc.queryForList("SELECT id FROM alarm_ingestion_runs WHERE company_id=? AND feed_id=? AND status='SUCCEEDED' AND snapshot_at<? AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(config_json, '$.adapterVersion')), '') <> ? ORDER BY snapshot_at DESC LIMIT 1", company, config.feed().id(), timestamp(asOf), SOURCE_ROWS_VERSION);
         Long previousId = previousRuns.isEmpty() ? null : ((Number) previousRuns.get(0).get("id")).longValue();
         Set<String> before = previousId == null ? Set.of() : new HashSet<>(jdbc.queryForList("SELECT identity_key FROM alarm_observations WHERE company_id=? AND run_id=?", String.class, company, previousId));
         List<Object[]> batch = new ArrayList<>();
@@ -200,7 +209,7 @@ public class AlarmWorkflowService {
         for (int start = 0; start < batch.size(); start += 250)
             jdbc.batchUpdate("INSERT INTO alarm_observations(company_id,run_id,identity_key,circle_id,circle_name,zone_name,site_code,oem,technology,resource_name,alarm_code,alarm_text,source_severity,classification,included,service_affecting,site_down,raised_at,row_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", batch.subList(start, Math.min(start + 250, batch.size())));
         var result = new Outcome(inputRows, observations.size(), inputRows - observations.size(), unknownRules, unknownSites, previousId,
-                observations.size() - continuing, continuing, before.size() - continuing, "PROVISIONAL_RESOURCE_CODE_OR_TEXT_RAISED_AT_V1", false);
+                sourceRows ? 0 : observations.size() - continuing, continuing, before.size() - continuing, sourceRows ? "SOURCE_ROWS_NO_INCIDENT_IDENTITY_OR_COMPARISON" : "PROVISIONAL_RESOURCE_CODE_OR_TEXT_RAISED_AT_V1", false);
         if (jdbc.update("UPDATE alarm_ingestion_runs SET status='SUCCEEDED',result_json=?,message='Imported atomically; missing alarms are not automatically cleared',lease_token=NULL,lease_until=NULL,updated_at=UTC_TIMESTAMP(6) WHERE id=? AND lease_token=? AND status='RUNNING'", encode(result), id, token) != 1) throw conflict("Worker ownership changed.");
     }
     private void fail(long id, String token, String message, String result) {

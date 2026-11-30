@@ -39,6 +39,7 @@ public final class AlarmSummaryCalculator {
         return new Summary("alarm-summary-v1", zoneRows, circleRows, national.observed, national.included,
                 national.unmapped, national.downSites.size(), PENDING,
                 List.of("Counts are source observations, not certified unique incidents across feeds.",
+                        "Source-row imports preserve each workbook row without establishing unique incidents or cross-snapshot continuity.",
                         "Customer classification and inclusion come from the captured catalogue; source severity is separate.",
                         "Known down sites are distinct by circle, technology and mapped site; unmapped sites are reported separately.",
                         "Age is measured at each source snapshot. A site uses its greatest observed age across selected sources.",

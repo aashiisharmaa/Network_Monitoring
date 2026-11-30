@@ -10,7 +10,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = build_opener(NoRedirect())
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
 def measure(url, token, timeout):
@@ -20,15 +29,18 @@ def measure(url, token, timeout):
     started = time.perf_counter()
     status, size, error = None, None, None
     try:
-        with urlopen(Request(url, headers=headers), timeout=timeout) as response:
-            body = response.read()
+        with OPENER.open(Request(url, headers=headers), timeout=timeout) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
             status, size = response.status, len(body)
-            try:
-                payload = json.loads(body)
-                if isinstance(payload, dict) and payload.get("success") is False:
-                    error = "application_error"
-            except (ValueError, UnicodeDecodeError):
-                error = "invalid_json"
+            if size > MAX_RESPONSE_BYTES:
+                error = "response_too_large"
+            else:
+                try:
+                    payload = json.loads(body)
+                    if isinstance(payload, dict) and payload.get("success") is False:
+                        error = "application_error"
+                except (ValueError, UnicodeDecodeError):
+                    error = "invalid_json"
     except HTTPError as ex:
         status, error = ex.code, "http_error"
         ex.close()
@@ -97,7 +109,8 @@ def main():
               f"median={summary['median_ms']}ms p95={summary['p95_ms']}ms", flush=True)
     report["passed"] = not failed
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    with output.open('x', encoding='utf-8') as stream:
+        json.dump(report, stream, indent=2)
     print(f"Baseline saved: {output}")
     return 1 if failed else 0
 

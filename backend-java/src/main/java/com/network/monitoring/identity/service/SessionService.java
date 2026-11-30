@@ -4,8 +4,7 @@ import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -13,15 +12,15 @@ import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class SessionService {
 
     private static final Logger log = LoggerFactory.getLogger(SessionService.class);
-    private static final long TOKEN_CACHE_TTL_MILLIS = 30_000L;
-
     private final JdbcTemplate jdbcTemplate;
-    private final Map<String, CachedSession> tokenCache = new ConcurrentHashMap<>();
+    private final AtomicLong revocationGeneration = new AtomicLong();
 
     public SessionService(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
@@ -42,29 +41,45 @@ public class SessionService {
         if (token == null || token.isBlank()) {
             return false;
         }
-        CachedSession cached = tokenCache.get(token);
-        long now = System.currentTimeMillis();
-        if (cached != null && cached.expiresAtMillis() > now) {
-            return cached.active();
-        }
-
-        List<Integer> rows = jdbcTemplate.query("""
+        for (int attempt = 0; attempt < 3; attempt++) {
+            long generation = revocationGeneration.get();
+            // Always consult shared session storage. A per-instance active-token cache
+            // would keep accepting sessions revoked by a different application node.
+            List<Integer> rows = jdbcTemplate.query("""
                 SELECT 1
                 FROM `session`
                 WHERE `token` = ? AND `expiresAt` > ?
                 LIMIT 1
                 """, (rs, rowNum) -> rs.getInt(1), token, Timestamp.valueOf(LocalDateTime.now(ZoneOffset.UTC)));
-        boolean active = !rows.isEmpty();
-        tokenCache.put(token, new CachedSession(active, now + TOKEN_CACHE_TTL_MILLIS));
-        return active;
+            if (generation == revocationGeneration.get()) return !rows.isEmpty();
+        }
+        // Under sustained concurrent invalidation, do not accept an uncertain session.
+        return false;
     }
 
     public void deleteByToken(String token) {
         if (token == null || token.isBlank()) {
             return;
         }
-        tokenCache.remove(token);
         jdbcTemplate.update("DELETE FROM `session` WHERE `token` = ?", token);
+        invalidateSessions();
+    }
+
+    public void revokeUserSessions(long userId) {
+        jdbcTemplate.update("DELETE FROM `session` WHERE `userId` = ?", userId);
+        invalidateSessions();
+    }
+
+    private void invalidateSessions() {
+        revocationGeneration.incrementAndGet();
+        // A lookup can overlap a transaction before its deletion becomes visible.
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCompletion(int status) {
+                    revocationGeneration.incrementAndGet();
+                }
+            });
+        }
     }
 
     @Scheduled(cron = "0 10 2 * * *")
@@ -72,8 +87,6 @@ public class SessionService {
         if (!sessionTableExists()) {
             return;
         }
-        long now = System.currentTimeMillis();
-        tokenCache.entrySet().removeIf(entry -> entry.getValue().expiresAtMillis() <= now);
         jdbcTemplate.update("DELETE FROM `session` WHERE `expiresAt` <= ?",
                 Timestamp.valueOf(LocalDateTime.now(ZoneOffset.UTC)));
     }
@@ -101,6 +114,4 @@ public class SessionService {
         }
     }
 
-    private record CachedSession(boolean active, long expiresAtMillis) {
-    }
 }

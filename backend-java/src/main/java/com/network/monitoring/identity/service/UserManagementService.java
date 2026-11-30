@@ -5,17 +5,13 @@ import com.network.monitoring.identity.repository.UserRepository;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
-import org.springframework.boot.context.event.ApplicationReadyEvent;
-import org.springframework.context.event.EventListener;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class UserManagementService {
 
-    private static final String BOOTSTRAP_SUPER_ADMIN_EMAIL = "aditya.singh@vinfocom.co.in";
-    private static final String BOOTSTRAP_SUPER_ADMIN_PASSWORD = "Adi@123";
     private static final String ROLE_SUPER_ADMIN = "SUPER_ADMIN";
     private static final String ROLE_USER = "USER";
     private static final String ROLE_ADMIN = "ADMIN";
@@ -25,26 +21,16 @@ public class UserManagementService {
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final RoleAuthorizationService roleAuthorizationService;
+    private final SessionService sessionService;
 
     public UserManagementService(UserRepository userRepository,
                                  PasswordEncoder passwordEncoder,
-                                 RoleAuthorizationService roleAuthorizationService) {
+                                 RoleAuthorizationService roleAuthorizationService,
+                                 SessionService sessionService) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.roleAuthorizationService = roleAuthorizationService;
-    }
-
-    @EventListener(ApplicationReadyEvent.class)
-    public void ensureBootstrapSuperAdmin() {
-        Optional<User> existing = userRepository.findByEmail(BOOTSTRAP_SUPER_ADMIN_EMAIL);
-        User user = existing.orElseGet(User::new);
-        user.setEmail(BOOTSTRAP_SUPER_ADMIN_EMAIL);
-        if (user.getPassword() == null || !passwordEncoder.matches(BOOTSTRAP_SUPER_ADMIN_PASSWORD, user.getPassword())) {
-            user.setPassword(passwordEncoder.encode(BOOTSTRAP_SUPER_ADMIN_PASSWORD));
-        }
-        user.setRole(ROLE_SUPER_ADMIN);
-        user.setStatus(STATUS_ACTIVE);
-        userRepository.save(user);
+        this.sessionService = sessionService;
     }
 
     public List<Map<String, Object>> listUsers() {
@@ -77,6 +63,19 @@ public class UserManagementService {
         user.setRole(normalizeRole(string(body.get("role"))));
         user.setStatus(normalizeStatus(string(body.get("status"))));
         return payload(userRepository.save(user));
+    }
+
+    @Transactional
+    public void resetPassword(long userId, String password) {
+        try { roleAuthorizationService.requireSuperAdmin(); }
+        catch (IllegalArgumentException ex) { throw new org.springframework.security.access.AccessDeniedException("Super admin access is required."); }
+        if (password == null || !AuthService.PASSWORD_REGEX.matcher(password).matches()) {
+            throw new IllegalArgumentException("Password must be at least 8 characters long and include uppercase, lowercase, digit, and special character.");
+        }
+        User user = userRepository.findById(userId).orElseThrow(() -> new IllegalArgumentException("Account not found."));
+        user.setPassword(passwordEncoder.encode(password));
+        userRepository.save(user);
+        sessionService.revokeUserSessions(userId);
     }
 
     private void validateRequired(String email, String password) {
@@ -112,8 +111,8 @@ public class UserManagementService {
         item.put("id", user.getId());
         item.put("email", user.getEmail());
         item.put("companyId", user.getCompanyId());
-        item.put("role", user.getRole() == null || user.getRole().isBlank() ? ROLE_USER : user.getRole());
-        item.put("status", user.getStatus() == null || user.getStatus().isBlank() ? STATUS_ACTIVE : user.getStatus());
+        item.put("role", user.getRole() == null || user.getRole().isBlank() ? "UNASSIGNED" : user.getRole());
+        item.put("status", user.getStatus() == null || user.getStatus().isBlank() ? "UNASSIGNED" : user.getStatus());
         return item;
     }
 

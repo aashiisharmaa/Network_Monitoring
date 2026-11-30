@@ -18,6 +18,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.security.access.AccessDeniedException;
 
 @RestController
 @RequestMapping({"/upload", "/api/v1/upload"})
@@ -64,6 +65,8 @@ public class UploadController {
     public ResponseEntity<Map<String, Object>> getUploadJob(@PathVariable("jobId") Long jobId) {
         try {
             return ResponseEntity.ok(uploadJobService.getJob(jobId));
+        } catch (AccessDeniedException ex) {
+            return ResponseEntity.status(403).body(errorResponse("Upload job access denied."));
         } catch (IllegalArgumentException ex) {
             return ResponseEntity.badRequest().body(errorResponse(ex.getMessage()));
         } catch (Exception ex) {
@@ -75,6 +78,8 @@ public class UploadController {
     public ResponseEntity<Map<String, Object>> listUploadJobs(@RequestParam(value = "limit", required = false) Integer limit) {
         try {
             return ResponseEntity.ok(uploadJobService.listJobs(limit));
+        } catch (AccessDeniedException ex) {
+            return ResponseEntity.status(403).body(errorResponse("Upload job access denied."));
         } catch (Exception ex) {
             return ResponseEntity.status(500).body(errorResponse(ex.getMessage()));
         }
@@ -84,6 +89,8 @@ public class UploadController {
     public ResponseEntity<Map<String, Object>> retryUploadJob(@PathVariable("jobId") Long jobId) {
         try {
             return ResponseEntity.ok(uploadJobService.retryJob(jobId));
+        } catch (AccessDeniedException ex) {
+            return ResponseEntity.status(403).body(errorResponse("Upload job access denied."));
         } catch (JobCapacityException ex) {
             return capacityResponse(ex);
         } catch (IllegalArgumentException ex) {
