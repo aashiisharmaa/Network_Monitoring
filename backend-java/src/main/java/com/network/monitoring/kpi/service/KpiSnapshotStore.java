@@ -27,7 +27,11 @@ public class KpiSnapshotStore {
             jdbc.queryForList("SELECT fileId FROM kpi_dataset_snapshots LIMIT 0");
             jdbc.queryForList("SELECT id,attempts FROM kpi_ingestion_runs LIMIT 0");
         } catch (org.springframework.dao.DataAccessException ex) {
-            throw new IllegalStateException("Apply backend-java/db/migrations/002_kpi_ingestion_ledger.sql before starting this build.", ex);
+            Throwable cause = ex.getMostSpecificCause();
+            if (cause instanceof java.sql.SQLException sql && (sql.getErrorCode() == 1146 || "42S02".equals(sql.getSQLState()))) {
+                throw new IllegalStateException("A KPI ingestion table is missing. Apply backend-java/db/migrations/002_kpi_ingestion_ledger.sql to the configured database before starting.", ex);
+            }
+            throw new IllegalStateException("Cannot verify KPI ingestion tables. Check the configured database connection, selected schema and user permissions; see backend-java/README.md.", ex);
         }
     }
 
