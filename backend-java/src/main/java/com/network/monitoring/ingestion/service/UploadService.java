@@ -756,7 +756,7 @@ public class UploadService {
         payload.put("SupplementryInfo", supplementaryInfo.isBlank() ? "N/A" : supplementaryInfo);
         payload.put("Severity", normalizeSeverity(row.getPerceivedSeverity()));
         payload.put("AlarmTime", row.getDatetime());
-        payload.put("StandardAging", getStandardAging(row.getDatetime()));
+        payload.put("StandardAging", row.getDatetime() == null ? firstNonBlank(row.getFilterTime(), "N/A") : getStandardAging(row.getDatetime()));
         return payload;
     }
 
@@ -1088,7 +1088,7 @@ public class UploadService {
             }
 
             Map<String, Object> canonicalRow = new LinkedHashMap<>();
-            canonicalRow.put("date", parseDatePartSafe(pickValue(normalized, "date", "datetime", "timestamp", "time")));
+            canonicalRow.put("date", parseKpiDateSafe(pickValue(normalized, "date", "datetime", "timestamp", "time")));
             canonicalRow.put("cellName", safeString(pickValue(normalized, "cellname", "cellid", "cell", "shortname", "short_name")));
             canonicalRow.put("site", safeString(pickValue(normalized, "site", "siteid", "site_name", "sitename")));
             canonicalRow.put("band", safeString(pickValue(normalized, "band", "frequency_band", "layer", "carrier")));
@@ -1501,7 +1501,7 @@ public class UploadService {
         return null;
     }
 
-    private String parseDatePartSafe(Object value) {
+    private String parseKpiDateSafe(Object value) {
         if (value == null) {
             return null;
         }
@@ -1509,7 +1509,7 @@ public class UploadService {
             return text;
         }
         LocalDateTime parsed = parseDateSafe(value);
-        return parsed == null ? null : parsed.toLocalDate().toString();
+        return parsed == null ? null : parsed.toString();
     }
 
     private LocalDateTime parseDateTimeLoose(String value) {

@@ -12,7 +12,7 @@ OUTPUT = ROOT / 'reports/performance'
 MAP_SDK = r'''
 import React from '/node_modules/.vite/deps/react.js';
 const {useEffect,useState}=React;
-class InfoWindow {setContent(x){this.content=x}setPosition(x){}open(map){this.map=map}close(){this.map=null}getMap(){return this.map}}
+class InfoWindow {setContent(x){this.content=x;window.__lastInfoContent=x}setPosition(x){}open(map){this.map=map}close(){this.map=null}getMap(){return this.map}}
 class Bounds {constructor(){this.points=[]}extend(x){this.points.push(x);return this}isEmpty(){return !this.points.length}}
 class Native {constructor(){window.__nativeLines=(window.__nativeLines||0)+1}setMap(){}addListener(){return {remove(){}}}setIcon(){}setZIndex(){}}
 window.google={maps:{InfoWindow,LatLngBounds:Bounds,Size:class{},Point:class{},Polyline:Native,Marker:Native,Polygon:Native,SymbolPath:{CIRCLE:'CIRCLE'},event:{addListenerOnce:(map,name,fn)=>map.addListener(name,fn),removeListener:listener=>listener.remove()}}};
@@ -33,7 +33,10 @@ async def main():
         if request.method=='OPTIONS': await route.fulfill(status=204,headers=headers);return
         state['calls'].append(path)
         file=query.get('fileId',[''])[0]
-        if path=='upload/uploads/history': data=[{'id':100,'fileName':'Synthetic sites A','remarks':'[site]'},{'id':101,'fileName':'Synthetic sites B','remarks':'[site]'},{'id':200,'fileName':'Synthetic KPI A','remarks':'[kpi]'},{'id':201,'fileName':'Synthetic KPI B','remarks':'[kpi]'}]
+        if path=='upload/uploads/history': data=[{'id':100,'fileName':'Synthetic sites A','remarks':'[site]'},{'id':101,'fileName':'Synthetic sites B','remarks':'[site]'},{'id':200,'fileName':'Synthetic KPI A','remarks':'[kpi]'},{'id':201,'fileName':'Synthetic KPI B','remarks':'[kpi]'},{'id':202,'fileName':'KPI_for_Site_Map_Sample_Multiband.xlsx','remarks':'[kpi]'},{'id':203,'fileName':'Synthetic KPI Evidence','remarks':'[kpi]'},{'id':300,'fileName':'Synthetic alarms','remarks':'[alarm]'}]
+        elif path=='upload/alarm-data':
+            assert file=='300', 'Alarm request must use the selected upload'
+            await route.fulfill(json={'success':True,'data':[{'id':1,'Name':'SITE_A_CELL','AlarmText':'Synthetic radio alarm','Severity':'Major'},{'id':2,'Name':'NOT_PRESENT','AlarmText':'Unmatched alarm','Severity':'Minor'}],'pagination':{'totalCount':2}},headers=headers);return
         elif path=='upload/site-data':
             page=int(query.get('page',['1'])[0]);state['pages'].append((file,page))
             if file=='101' and state['fail_site']:
@@ -51,7 +54,13 @@ async def main():
         elif path=='site-prediction/recommendations':
             await asyncio.sleep(3 if file=='201' else .8)
             data={'data':[{'site':'SITE_A','cellName':'SITE_A_CELL','actionCode':'QUALITY_CHECK','score':90,'action':'AUTO_OLD','reason':'Synthetic'}]}
-        elif path=='site-prediction/lb-wcf': data={'records':[],'summary':{'rows':1,'unbalanced_count':0,'balanced_count':1},'warnings':[]}
+        elif path=='site-prediction/readiness': data={'rowCount':10,'cellCount':1,'missingCellRows':0,'missingDateRows':0,'numericMetricCount':2,'firstObservedDate':'2024-01-01','lastObservedDate':'2024-01-02','dateValuesChecked':2,'invalidDateValues':1 if file=='203' else 0,'dateValidationSampled':False}
+        elif path=='site-prediction/ta-preview': data={'valid':True,'matchedRows':1,'totalRows':2,'excludedRows':1,'message':'TA matches some KPI rows; unmatched rows will be excluded.'}
+        elif path=='site-prediction/lb-wcf':
+            if file=='202':
+                await route.fulfill(status=500,json={'success':False,'message':'Synthetic backend failure'},headers=headers);return
+            data={'records':[{'Cell':'SITE_A_CELL','Site':'SITE_A','Band_Unbalanced':'Not Balanced','RRC_SR%':97,'PRB DL Utilization %':81,'PRB_Threshold':85}] if file=='203' else [],'summary':{'rows':1,'unbalanced_count':1 if file=='203' else 0,'balanced_count':0 if file=='203' else 1,'ta_kpi_rows_matched':1 if file=='203' else None,'ta_kpi_rows_total':2 if file=='203' else None,'warnings':['TA matches 1 of 2 KPI rows. Unmatched rows are excluded.'] if file=='203' else []},'taInputProvided':file=='203','taInputUsed':file=='203','warnings':[]}
+            if file=='203': data['inputProvenance']={'fileId':203,'analysisInputSha256':'synthetic-hash','engineSourcesChangedDuringRun':False}
         elif path=='alarms/summary': data={'total':0}
         elif path=='alarms': data={'items':[]}
         elif path=='kpi/worst-cells': data={'data':[]}
@@ -77,6 +86,13 @@ async def main():
             print('MAP DIAGNOSTIC',json.dumps({'errors':errors,'calls':state['calls'],'body':(await page.locator('body').inner_text())[:1800]}),flush=True)
             await page.screenshot(path=str(OUTPUT/'map-debug.png'),full_page=True)
         await page.wait_for_function("window.__mapLayers?.find(l=>l.id==='deck-sites')?.props.data.length===2")
+        await page.evaluate('''() => {
+          const layer = window.__mapLayers.find(l => l.id === 'deck-sites');
+          const row = { ...layer.props.data[0], Site_Name: '<img src=x onerror="window.__mapInjected=1"><script>window.__mapInjected=1</script>Unsafe' };
+          layer.props.onHover({ object: row, coordinate: [77.2, 28.6] });
+        }''')
+        content=await page.evaluate('window.__lastInfoContent')
+        assert 'onerror' not in content.lower() and '<script' not in content.lower() and '<img' not in content.lower(), 'Untrusted map content was not sanitized'
         assert ('100',2) in state['pages']
         await expect(page.locator('.map-toolbar')).to_have_css('display','flex')
         fit_count=await page.evaluate('window.__testMap.fits||0')
@@ -92,9 +108,15 @@ async def main():
         await page.screenshot(path=str(OUTPUT/'map-site-picker.png'),full_page=False)
         await page.get_by_role('button',name='Collapse legend',exact=True).click()
         await page.get_by_role('button',name='Filter',exact=True).click()
+        await page.get_by_role('switch',name='Alarms OFF',exact=True).click()
+        await page.get_by_label('Alarm source',exact=True).select_option('300')
+        await expect(page.get_by_text('1 matched to unique sites; 1 unmatched or ambiguous.',exact=False)).to_be_visible()
+        await page.get_by_role('switch',name='Alarms ON',exact=True).click()
+        await page.evaluate('window.__nativeLines=0')
         await page.get_by_label('KPI Upload File',exact=True).first.select_option('201')
         await page.get_by_label('Worst Cell KPI Metric',exact=True).first.select_option('throughput')
-        await page.get_by_role('switch',name='Predictions OFF',exact=True).click()
+        await page.get_by_role('switch',name='Recommendations OFF',exact=True).click()
+        await expect(page.get_by_label('Analysis input readiness').first).to_contain_text('10 rows')
         await page.get_by_role('button',name='Run analysis',exact=True).first.click()
         await page.locator('#map-analytics-panel').get_by_text('LB prediction completed. No unbalanced/actionable cells found.',exact=False).first.wait_for()
         await expect(page.get_by_label('KPI recommendation evidence')).to_be_visible()
@@ -105,7 +127,7 @@ async def main():
         assert await page.get_by_label('Worst Cell KPI Metric',exact=True).first.input_value()=='throughput'
         assert await page.get_by_text('OLD_METRIC',exact=True).count()==0
         assert not await page.evaluate("window.__mapLayers.find(l=>l.id==='deck-predictions')?.props.data.length"),'Automatic predictions overwrote the newer manual LB result'
-        await page.get_by_role('switch',name='Predictions ON',exact=True).click()
+        await page.get_by_role('switch',name='Recommendations ON',exact=True).click()
         # Base sites survive overlay enable/disable; only one renderer draws handovers.
         await page.get_by_role('switch',name='Tech Handovers',exact=True).click()
         await page.wait_for_function("window.__mapLayers.some(l=>l.id==='deck-handover-relations')")
@@ -170,11 +192,40 @@ async def main():
         await page.screenshot(path=str(OUTPUT/'map-analytics-mobile.png'),full_page=False)
         await page.get_by_role('button',name='Close analytics',exact=True).click()
         await page.set_viewport_size({'width':1440,'height':1000})
+        await page.get_by_role('button',name='Filter',exact=True).click()
+        await page.get_by_label('KPI Upload File',exact=True).first.select_option('203')
+        await page.get_by_role('switch',name='Recommendations OFF',exact=True).click()
+        await page.locator('input[type=file]').first.set_input_files({'name':'synthetic-ta.csv','mimeType':'text/csv','buffer':b'Cell,Site,Band\nA,B,C\n'})
+        await page.get_by_role('button',name='Check TA file',exact=True).click()
+        await expect(page.get_by_text('Matched: 1 / 2 KPI rows; excluded: 1.',exact=True)).to_be_visible()
+        await page.get_by_role('button',name='Run analysis',exact=True).first.click()
+        evidence=page.get_by_label('KPI recommendation evidence')
+        await expect(evidence).to_be_visible()
+        await expect(evidence).to_contain_text('Filename suggests synthetic demo data; source origin has not been verified.')
+        await evidence.locator('summary').filter(has_text='SITE_A_CELL').click()
+        await expect(evidence).to_contain_text('RRC success: 97%')
+        await expect(evidence).to_contain_text('display screening comparison < 98%')
+        await expect(evidence).to_contain_text('not approved customer targets')
+        await expect(evidence).to_contain_text('1 checked date string is invalid or unsupported')
+        await expect(evidence.get_by_text('1 of 2 KPI rows matched',exact=False)).to_be_visible()
+        await expect(evidence.get_by_text('Unmatched rows are excluded.',exact=False)).to_be_visible()
+        await page.get_by_role('button',name='Close analytics',exact=True).click()
+        await page.get_by_role('button',name='Filter',exact=True).click()
+        async with page.expect_download() as download_info:
+            await page.get_by_role('button',name='Download run manifest',exact=True).click()
+        download = await download_info.value
+        assert download.suggested_filename == 'lb-analysis-203-manifest.json'
+        manifest = json.loads(Path(await download.path()).read_text(encoding='utf-8'))
+        assert manifest['analysisInputSha256'] == 'synthetic-hash'
+        await page.get_by_label('KPI Upload File',exact=True).first.select_option('202')
+        await page.get_by_role('button',name='Run analysis',exact=True).first.click()
+        await expect(page.get_by_text('Synthetic backend failure',exact=False).first).to_be_visible()
+        assert await page.get_by_text('Using bundled sample KPI rows',exact=False).count()==0
         await page.locator('a[href="/recommendation"]').click()
         await page.wait_for_function('window.__overlayFinalized===true')
         assert await page.evaluate('window.__testMap.listenerCount()')==0
         assert not errors,errors
-        (OUTPUT/'map-browser-checks.json').write_text(json.dumps({'checks':['all site pages','fit filtered sites','legend search and empty recovery','display Escape and focus restoration','coordinate validation','obsolete metric responses ignored','newer manual LB result wins over pending automatic response','overlay toggle preserves sites','single handover renderer','zoom geometry update','independent size controls','real PDF exporter','source retry','mobile overflow','overlay and listener cleanup'],'sdk':'instrumented Google Maps/deck adapters; external basemap not exercised','pageErrors':errors,'customerDatabaseWrites':0},indent=2))
+        (OUTPUT/'map-browser-checks.json').write_text(json.dumps({'checks':['all site pages','fit filtered sites','legend search and empty recovery','display Escape and focus restoration','coordinate validation','obsolete metric responses ignored','newer manual LB result wins over pending automatic response','failed analysis does not substitute bundled samples','overlay toggle preserves sites','single handover renderer','zoom geometry update','independent size controls','real PDF exporter','source retry','mobile overflow','overlay and listener cleanup'],'sdk':'instrumented Google Maps/deck adapters; external basemap not exercised','pageErrors':errors,'customerDatabaseWrites':0},indent=2))
         await browser.close()
     print('Map browser checks passed')
 

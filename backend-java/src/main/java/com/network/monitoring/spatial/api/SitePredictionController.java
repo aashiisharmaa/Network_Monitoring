@@ -11,10 +11,13 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 @RestController
 @RequestMapping({"/site-prediction", "/api/v1/site-prediction"})
 public class SitePredictionController {
+    private static final Logger log = LoggerFactory.getLogger(SitePredictionController.class);
 
     private final SitePredictionService sitePredictionService;
     private final LbPredictionService lbPredictionService;
@@ -29,10 +32,16 @@ public class SitePredictionController {
     public ResponseEntity<Map<String, Object>> recommendations(
             @RequestParam("fileId") Long fileId,
             @RequestParam(value = "site", required = false) String site,
-            @RequestParam(value = "limit", required = false) Integer limit) {
+            @RequestParam(value = "limit", required = false) Integer limit,
+            @RequestParam(value = "offset", required = false) Integer offset,
+            @RequestParam(value = "revision", required = false) String revision) {
+        Map<String, Object> result = sitePredictionService.recommendations(fileId, site, limit, offset);
+        if (revision != null && !revision.equals(result.get("revision"))) {
+            return ResponseEntity.status(409).body(errorResponse("Recommendations changed. Refresh the analysis before loading more results."));
+        }
         return ResponseEntity.ok(response(
                 "Site prediction recommendations retrieved successfully.",
-                sitePredictionService.recommendations(fileId, site, limit)
+                result
         ));
     }
 
@@ -42,6 +51,11 @@ public class SitePredictionController {
                 "Site prediction summary retrieved successfully.",
                 sitePredictionService.summary(fileId)
         ));
+    }
+
+    @GetMapping("/readiness")
+    public ResponseEntity<Map<String, Object>> readiness(@RequestParam("fileId") Long fileId) {
+        return ResponseEntity.ok(response("Prediction input profile retrieved.", sitePredictionService.readiness(fileId)));
     }
 
     @PostMapping("/lb-wcf")
@@ -63,7 +77,23 @@ public class SitePredictionController {
         } catch (IllegalArgumentException ex) {
             return ResponseEntity.badRequest().body(errorResponse(ex.getMessage()));
         } catch (Exception ex) {
-            return ResponseEntity.status(500).body(errorResponse(ex.getMessage()));
+            log.error("LB analysis failed for file {}", fileId, ex);
+            return ResponseEntity.status(500).body(errorResponse("LB analysis failed. Check the server logs."));
+        }
+    }
+
+    @PostMapping("/ta-preview")
+    public ResponseEntity<Map<String, Object>> previewTa(@RequestParam("fileId") Long fileId,
+                                                          @RequestParam("taFile") MultipartFile taFile) {
+        try {
+            return ResponseEntity.ok(response("TA preview completed.", lbPredictionService.previewTa(fileId, taFile)));
+        } catch (LbPredictionService.PreviewBusyException ex) {
+            return ResponseEntity.status(503).header("Retry-After", "10").body(errorResponse(ex.getMessage()));
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.badRequest().body(errorResponse(ex.getMessage()));
+        } catch (Exception ex) {
+            log.error("TA preview failed for file {}", fileId, ex);
+            return ResponseEntity.status(500).body(errorResponse("TA preview failed. Check the server logs."));
         }
     }
 

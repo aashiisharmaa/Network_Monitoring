@@ -45,7 +45,7 @@ public class SettingService {
     @Transactional(readOnly = true)
     public Map<String, Object> getSettings(Long fileId) {
         Threshold globalRow = thresholdRepository.findFirstByFileIdIsNullOrderByIdAsc()
-                .orElseGet(this::createDefaultGlobalThreshold);
+                .orElseGet(this::newDefaultGlobalThreshold);
         Threshold scopedRow = fileId == null ? null : thresholdRepository.findByFileId(fileId).orElse(null);
 
         Map<String, Object> globalPayload = buildThresholdPayload(globalRow);
@@ -74,7 +74,7 @@ public class SettingService {
             throw new NoSuchElementException("No upload found for fileId " + fileId + ".");
         }
 
-        Threshold existingRow = fileId == null ? thresholdRepository.findFirstByFileIdIsNullOrderByIdAsc().orElseGet(this::createDefaultGlobalThreshold)
+        Threshold existingRow = fileId == null ? thresholdRepository.findFirstByFileIdIsNullOrderByIdAsc().orElseGet(this::newDefaultGlobalThreshold)
                 : thresholdRepository.findByFileId(fileId).orElse(null);
 
         if (existingRow == null) {
@@ -209,12 +209,12 @@ public class SettingService {
         }
     }
 
-    private Threshold createDefaultGlobalThreshold() {
+    private Threshold newDefaultGlobalThreshold() {
         Threshold threshold = new Threshold();
         threshold.setFileId(null);
         threshold.setCreatedAt(LocalDateTime.now());
         threshold.setUpdatedAt(LocalDateTime.now());
-        return thresholdRepository.save(threshold);
+        return threshold;
     }
 
     private Map<String, Object> buildThresholdPayload(Threshold threshold) {

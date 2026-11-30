@@ -8,6 +8,16 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 class KpiDynamicBatchBindingTest {
+    @Test void equalMetricsAtDifferentHoursAreNotDeduplicated() {
+        var jdbc=mock(JdbcTemplate.class);var service=new KpiDynamicDataService(jdbc);clearInvocations(jdbc);
+        service.appendRecords(500,1L,List.of(
+                Map.of("date","2026-11-19T22:00","cellName","DEMO_CELL","metrics",Map.of("rrc",99d)),
+                Map.of("date","2026-11-19T23:00","cellName","DEMO_CELL","metrics",Map.of("rrc",99d))));
+        var batches=ArgumentCaptor.forClass(List.class);
+        verify(jdbc,times(2)).batchUpdate(anyString(),batches.capture(),any(int[].class));
+        assertEquals(2,batches.getAllValues().get(0).size());
+        assertEquals(2,batches.getAllValues().get(1).size());
+    }
     @Test void globalRecordsBindNullCompanyWithExplicitSqlTypesForBothTables() {
         var jdbc=mock(JdbcTemplate.class);var service=new KpiDynamicDataService(jdbc);clearInvocations(jdbc);
         service.appendRecords(500,null,List.of(Map.of("date","2026-11-19","cellName","DEMO_CELL","metrics",Map.of("rrc",99d))));

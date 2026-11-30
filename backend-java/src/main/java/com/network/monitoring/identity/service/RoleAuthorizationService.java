@@ -5,6 +5,7 @@ import com.network.monitoring.identity.repository.UserRepository;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.security.access.AccessDeniedException;
 
 @Service
 public class RoleAuthorizationService {
@@ -39,10 +40,7 @@ public class RoleAuthorizationService {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new IllegalArgumentException("Authenticated user was not found."));
         String role = user.getRole();
-        if (role == null || role.isBlank()) {
-            return;
-        }
-        if (!"SUPER_ADMIN".equalsIgnoreCase(role)) {
+        if (!"ACTIVE".equalsIgnoreCase(user.getStatus()) || role == null || !"SUPER_ADMIN".equalsIgnoreCase(role.trim())) {
             throw new IllegalArgumentException("Super admin access is required.");
         }
     }
@@ -55,7 +53,7 @@ public class RoleAuthorizationService {
         return userRepository.findById(userId)
                 .map(user -> {
                     String role = user.getRole();
-                    return role == null || role.isBlank() || "SUPER_ADMIN".equalsIgnoreCase(role);
+                    return "ACTIVE".equalsIgnoreCase(user.getStatus()) && role != null && "SUPER_ADMIN".equalsIgnoreCase(role.trim());
                 })
                 .orElse(false);
     }
@@ -74,6 +72,13 @@ public class RoleAuthorizationService {
         if (isCurrentUserSuperAdmin()) {
             return requestedCompanyId;
         }
-        return currentUserCompanyIdOrNull();
+        Long id = currentUserId();
+        User user = id == null ? null : userRepository.findById(id).orElse(null);
+        String role = user == null || user.getRole() == null ? "" : user.getRole().trim();
+        if (user == null || !"ACTIVE".equalsIgnoreCase(user.getStatus())
+                || !("ADMIN".equalsIgnoreCase(role) || "USER".equalsIgnoreCase(role)) || user.getCompanyId() == null) {
+            throw new AccessDeniedException("Active company assignment is required.");
+        }
+        return user.getCompanyId();
     }
 }

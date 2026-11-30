@@ -233,8 +233,8 @@ def perform_feature_engineering(kpi_df: pd.DataFrame, ta_df: pd.DataFrame) -> pd
     kpi_df = kpi_df.copy()
     ta_df = ta_df.copy()
     for key in ["Cell", "Site", "Band"]:
-        kpi_df[key] = kpi_df[key].astype(str).str.strip()
-        ta_df[key] = ta_df[key].astype(str).str.strip()
+        kpi_df[key] = kpi_df[key].fillna("").astype(str).str.strip()
+        ta_df[key] = ta_df[key].fillna("").astype(str).str.strip()
 
     merged = pd.merge(kpi_df, ta_df, how="inner", on=["Cell", "Site", "Band"])
     if merged.empty:
@@ -433,11 +433,59 @@ def analyze_worst_cells(df: pd.DataFrame, config: Dict[str, Any]) -> pd.DataFram
     return out[columns] if columns else out
 
 
+def ta_match_counts(kpi_df: pd.DataFrame, ta_df: pd.DataFrame) -> Tuple[int, int]:
+    keys = ["Cell", "Site", "Band"]
+    _require_columns(kpi_df, keys, "KPI input")
+    _require_columns(ta_df, keys, "TA input")
+    kpi_keys = kpi_df[keys].fillna("").astype(str).apply(lambda col: col.str.strip())
+    ta_keys = ta_df[keys].fillna("").astype(str).apply(lambda col: col.str.strip())
+    if ta_keys.eq("").any(axis=None):
+        raise ValueError("TA input has missing Cell, Site, or Band identifiers.")
+    if ta_keys.duplicated().any():
+        raise ValueError("TA input has duplicate Cell, Site, and Band identifiers; resolve them before analysis.")
+    valid_kpi = ~kpi_keys.eq("").any(axis=1)
+    matched = valid_kpi & pd.MultiIndex.from_frame(kpi_keys).isin(pd.MultiIndex.from_frame(ta_keys))
+    return int(matched.sum()), int(len(kpi_keys))
+
+
+def validate_ta_distances(ta_df: pd.DataFrame) -> None:
+    values = ta_df[DISTANCE_COLUMNS].apply(pd.to_numeric, errors="coerce")
+    if not np.isfinite(values.to_numpy(dtype=float)).all() or values.lt(0).any(axis=None):
+        raise ValueError("TA distance bins must contain finite, non-negative numeric values.")
+    if values.sum(axis=1).le(0).any():
+        raise ValueError("Each TA row must have a positive total across distance bins.")
+
+
+def preview_ta(kpi_path: str, ta_path: str) -> Dict[str, Any]:
+    kpi_df = _read_frame(kpi_path)
+    ta_df = _read_frame(ta_path)
+    if len(ta_df) > 100000:
+        raise ValueError("TA preview supports at most 100,000 rows.")
+    required = ["Cell", "Site", "Band", *DISTANCE_COLUMNS]
+    missing = [column for column in required if column not in ta_df.columns]
+    if missing:
+        return {"valid": False, "missingColumns": missing, "matchedRows": None, "totalRows": len(kpi_df),
+                "message": "The TA file is missing required columns."}
+    try:
+        validate_ta_distances(ta_df)
+        matched, total = ta_match_counts(kpi_df, ta_df)
+    except ValueError as exc:
+        return {"valid": False, "missingColumns": [], "matchedRows": None, "totalRows": len(kpi_df),
+                "message": str(exc)}
+    return {"valid": matched > 0, "missingColumns": [], "matchedRows": matched, "totalRows": total,
+            "excludedRows": total - matched,
+            "message": "TA matches some KPI rows; unmatched rows will be excluded." if 0 < matched < total
+                       else "No KPI rows match the TA file." if matched == 0 else "All KPI rows match the TA file.",
+            "limitations": "Exact Cell/Site/Band matching only; source values and units still need review."}
+
+
 def run_lb_wcf(kpi_path: str, ta_path: Optional[str], config: Dict[str, Any], output_path: Optional[str] = None) -> Dict[str, Any]:
     input_sheet = config.get("sheet_name")
     kpi_df = _read_frame(kpi_path, input_sheet)
     warnings: List[str] = []
     ta_input_used = False
+    ta_matched_rows = None
+    ta_total_rows = None
     if ta_path:
         ta_df = _read_frame(ta_path, config.get("ta_sheet_name"))
         missing_ta_columns = [col for col in ["Cell", "Site", "Band", *DISTANCE_COLUMNS] if col not in ta_df.columns]
@@ -448,6 +496,10 @@ def run_lb_wcf(kpi_path: str, ta_path: Optional[str], config: Dict[str, Any], ou
             )
             engineered = prepare_kpi_only_input(kpi_df)
         else:
+            validate_ta_distances(ta_df)
+            ta_matched_rows, ta_total_rows = ta_match_counts(kpi_df, ta_df)
+            if ta_matched_rows < ta_total_rows:
+                warnings.append(f"TA matches {ta_matched_rows} of {ta_total_rows} KPI rows on Cell, Site, and Band. Unmatched rows are excluded from this TA-assisted analysis.")
             engineered = perform_feature_engineering(kpi_df, ta_df)
             ta_input_used = True
     else:
@@ -465,6 +517,8 @@ def run_lb_wcf(kpi_path: str, ta_path: Optional[str], config: Dict[str, Any], ou
             "balanced_count": int(len(result_df) - unbalanced_count),
             "method": str(config.get("method", "both")),
             "ta_input_used": ta_input_used,
+            "ta_kpi_rows_matched": ta_matched_rows,
+            "ta_kpi_rows_total": ta_total_rows,
             "warnings": warnings,
         },
         "records": _to_records(result_df),

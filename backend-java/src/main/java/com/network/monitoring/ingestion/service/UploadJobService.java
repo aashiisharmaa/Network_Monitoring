@@ -4,6 +4,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.network.monitoring.platform.jobs.exception.JobCapacityException;
+import com.network.monitoring.identity.entity.User;
+import com.network.monitoring.identity.repository.UserRepository;
+import com.network.monitoring.identity.service.RoleAuthorizationService;
+import org.springframework.security.access.AccessDeniedException;
 import jakarta.annotation.PostConstruct;
 import java.io.IOException;
 import java.io.InputStream;
@@ -41,6 +45,8 @@ public class UploadJobService {
 
     private final JdbcTemplate jdbcTemplate;
     private final UploadService uploadService;
+    private final RoleAuthorizationService authorization;
+    private final UserRepository users;
     private final ObjectProvider<UploadJobService> selfProvider;
     private final Path jobFileBasePath;
     private final int retentionDays;
@@ -50,10 +56,14 @@ public class UploadJobService {
     public UploadJobService(JdbcTemplate jdbcTemplate,
                             UploadService uploadService,
                             ObjectProvider<UploadJobService> selfProvider,
+                            RoleAuthorizationService authorization,
+                            UserRepository users,
                             @Value("${app.upload-base-path:uploads}") String uploadBasePath,
                             @Value("${app.upload-job-retention-days:30}") int retentionDays) {
         this.jdbcTemplate = jdbcTemplate;
         this.uploadService = uploadService;
+        this.authorization = authorization;
+        this.users = users;
         this.selfProvider = selfProvider;
         Path configured = Paths.get(uploadBasePath == null || uploadBasePath.isBlank() ? "uploads" : uploadBasePath.trim());
         Path uploadRoot = configured.isAbsolute()
@@ -77,6 +87,8 @@ public class UploadJobService {
                   `contentType` VARCHAR(255) NULL,
                   `remarks` TEXT NULL,
                   `uploadedBy` VARCHAR(255) NULL,
+                  `ownerUserId` BIGINT NULL,
+                  `ownerCompanyId` BIGINT NULL,
                   `appendOption` VARCHAR(32) NULL,
                   `targetFileId` BIGINT NULL,
                   `columnMapping` LONGTEXT NULL,
@@ -92,6 +104,8 @@ public class UploadJobService {
         addColumnIfMissing("contentType", "ALTER TABLE `upload_jobs` ADD COLUMN `contentType` VARCHAR(255) NULL");
         addColumnIfMissing("remarks", "ALTER TABLE `upload_jobs` ADD COLUMN `remarks` TEXT NULL");
         addColumnIfMissing("uploadedBy", "ALTER TABLE `upload_jobs` ADD COLUMN `uploadedBy` VARCHAR(255) NULL");
+        addColumnIfMissing("ownerUserId", "ALTER TABLE `upload_jobs` ADD COLUMN `ownerUserId` BIGINT NULL");
+        addColumnIfMissing("ownerCompanyId", "ALTER TABLE `upload_jobs` ADD COLUMN `ownerCompanyId` BIGINT NULL");
         addColumnIfMissing("appendOption", "ALTER TABLE `upload_jobs` ADD COLUMN `appendOption` VARCHAR(32) NULL");
         addColumnIfMissing("targetFileId", "ALTER TABLE `upload_jobs` ADD COLUMN `targetFileId` BIGINT NULL");
         addColumnIfMissing("columnMapping", "ALTER TABLE `upload_jobs` ADD COLUMN `columnMapping` LONGTEXT NULL");
@@ -197,13 +211,19 @@ public class UploadJobService {
     }
 
     public Map<String, Object> listJobs(Integer limit) {
+        User actor = actor();
         int safeLimit = limit == null ? 20 : Math.max(1, Math.min(limit, 100));
-        List<Map<String, Object>> jobs = jdbcTemplate.query("""
+        boolean superAdmin = isSuperAdmin(actor);
+        if (!superAdmin && actor.getCompanyId() == null) throw new AccessDeniedException("Company assignment required.");
+        String sql = """
                 SELECT `id`, `fileName`, `status`, `progressPercent`, `message`, `resultJson`, `filePath`, `createdAt`, `updatedAt`
                 FROM `upload_jobs`
+                """ + (superAdmin ? "" : " WHERE `ownerCompanyId` = ? ") + """
                 ORDER BY `updatedAt` DESC, `id` DESC
                 LIMIT ?
-                """, (rs, rowNum) -> {
+                """;
+        Object[] args = superAdmin ? new Object[]{safeLimit} : new Object[]{actor.getCompanyId(), safeLimit};
+        List<Map<String, Object>> jobs = jdbcTemplate.query(sql, (rs, rowNum) -> {
             Map<String, Object> job = baseJobPayload(
                     rs.getLong("id"),
                     rs.getString("fileName"),
@@ -216,12 +236,24 @@ public class UploadJobService {
                     rs.getObject("updatedAt")
             );
             return job;
-        }, safeLimit);
+        }, args);
         return Map.of("success", true, "message", "Upload jobs loaded.", "data", jobs);
     }
 
     public Map<String, Object> retryJob(Long jobId) {
+        requireJobAccess(jobId, true);
         Map<String, Object> job = getJobRecord(jobId);
+        Long targetFileId = longValue(job.get("targetFileId"));
+        User retryActor = actor();
+        if (targetFileId != null && !isSuperAdmin(retryActor)) {
+            List<Map<String, Object>> targets = jdbcTemplate.queryForList(
+                    "SELECT companyId FROM uploadhistory WHERE id = ?", targetFileId);
+            Object owner = targets.isEmpty() ? null : targets.get(0).get("companyId");
+            if (!(owner instanceof Number) || retryActor.getCompanyId() == null
+                    || ((Number) owner).longValue() != retryActor.getCompanyId()) {
+                throw new AccessDeniedException("Upload target access denied.");
+            }
+        }
         String status = stringValue(job.get("status")).toUpperCase(Locale.ROOT);
         if (!"FAILED".equals(status)) {
             throw new IllegalArgumentException("Only failed upload jobs can be retried.");
@@ -278,6 +310,7 @@ public class UploadJobService {
         if (jobId == null) {
             throw new IllegalArgumentException("jobId is required.");
         }
+        requireJobAccess(jobId, false);
         List<Map<String, Object>> jobs = jdbcTemplate.query("""
                 SELECT `id`, `fileName`, `status`, `progressPercent`, `message`, `resultJson`, `filePath`, `createdAt`, `updatedAt`
                 FROM `upload_jobs`
@@ -336,14 +369,16 @@ public class UploadJobService {
                            Long targetFileId,
                            String columnMapping,
                            boolean cleanKpiData) {
+        User actor = actor();
+        if (!isSuperAdmin(actor) && actor.getCompanyId() == null) throw new AccessDeniedException("Company assignment required.");
         LocalDateTime now = LocalDateTime.now();
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update((PreparedStatementCreator) connection -> {
             PreparedStatement statement = connection.prepareStatement("""
                     INSERT INTO `upload_jobs`
                     (`fileName`, `status`, `progressPercent`, `message`, `contentType`, `remarks`, `uploadedBy`,
-                     `appendOption`, `targetFileId`, `columnMapping`, `cleanKpiData`, `createdAt`, `updatedAt`)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     `appendOption`, `targetFileId`, `columnMapping`, `cleanKpiData`, `createdAt`, `updatedAt`, `ownerUserId`, `ownerCompanyId`)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, Statement.RETURN_GENERATED_KEYS);
             statement.setString(1, fileName);
             statement.setString(2, "QUEUED");
@@ -362,6 +397,8 @@ public class UploadJobService {
             statement.setBoolean(11, cleanKpiData);
             statement.setTimestamp(12, Timestamp.valueOf(now));
             statement.setTimestamp(13, Timestamp.valueOf(now));
+            statement.setLong(14, actor.getId());
+            if (actor.getCompanyId() == null) statement.setObject(15, null); else statement.setLong(15, actor.getCompanyId());
             return statement;
         }, keyHolder);
         Number key = keyHolder.getKey();
@@ -369,6 +406,35 @@ public class UploadJobService {
             throw new IllegalStateException("Unable to create upload job.");
         }
         return key.longValue();
+    }
+
+    private User actor() {
+        Long id = authorization.currentUserId();
+        User actor = id == null ? null : users.findById(id).orElse(null);
+        String role = actor == null || actor.getRole() == null ? "" : actor.getRole().trim();
+        if (actor == null || !"ACTIVE".equalsIgnoreCase(actor.getStatus())
+                || !("SUPER_ADMIN".equalsIgnoreCase(role) || "ADMIN".equalsIgnoreCase(role) || "USER".equalsIgnoreCase(role))) {
+            throw new AccessDeniedException("Upload job access denied.");
+        }
+        return actor;
+    }
+
+    private boolean isSuperAdmin(User actor) { return "SUPER_ADMIN".equalsIgnoreCase(actor.getRole().trim()); }
+
+    private void requireJobAccess(Long jobId, boolean retry) {
+        User actor = actor();
+        if (isSuperAdmin(actor)) return;
+        if (jobId == null || actor.getCompanyId() == null) throw new AccessDeniedException("Upload job access denied.");
+        List<Map<String, Object>> owners = jdbcTemplate.queryForList(
+                "SELECT ownerUserId, ownerCompanyId FROM upload_jobs WHERE id = ?", jobId);
+        if (owners.isEmpty()) throw new AccessDeniedException("Upload job access denied.");
+        Object company = owners.get(0).get("ownerCompanyId");
+        Object owner = owners.get(0).get("ownerUserId");
+        if (!(company instanceof Number) || ((Number) company).longValue() != actor.getCompanyId()
+                || (retry && !"ADMIN".equalsIgnoreCase(actor.getRole())
+                    && (!(owner instanceof Number) || ((Number) owner).longValue() != actor.getId()))) {
+            throw new AccessDeniedException("Upload job access denied.");
+        }
     }
 
     private void updateJobFilePath(Long jobId, Path filePath) {

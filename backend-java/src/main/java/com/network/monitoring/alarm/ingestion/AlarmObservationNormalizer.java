@@ -39,7 +39,8 @@ public class AlarmObservationNormalizer {
                     if (mappedSite.circleId() != scope.circleId()) throw invalid("Row " + row.sourceRow() + ": site mapping conflicts with source circle.");
                     site = mappedSite.siteCode();
                 }
-                String key = digest(encode(List.of(row.oem(), row.technology(), row.resource(), row.alarmCode().isEmpty() ? row.alarmText() : row.alarmCode(), row.raisedAt().toString())).getBytes(StandardCharsets.UTF_8));
+                boolean sourceRows = "oss-source-rows-v1".equals(config.adapterVersion());
+                String key = digest(encode(sourceRows ? List.of("SOURCE_ROW", asOf.toString(), row.sourceRow()) : List.of(row.oem(), row.technology(), row.resource(), row.alarmCode().isEmpty() ? row.alarmText() : row.alarmCode(), row.raisedAt().toString())).getBytes(StandardCharsets.UTF_8));
                 var observation = new Observation(key, scope, site, row, rules.isEmpty() ? null : rules.get(0));
                 var previous = observations.putIfAbsent(key, observation);
                 if (previous != null && (!previous.row().alarmText().equals(row.alarmText()) || !previous.row().sourceSeverity().equals(row.sourceSeverity())

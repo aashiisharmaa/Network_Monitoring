@@ -5,6 +5,7 @@ import com.network.monitoring.licensing.security.LicenseGuardFilter;
 import com.network.monitoring.identity.repository.UserRepository;
 import com.network.monitoring.identity.service.RoleAuthorizationService;
 import com.network.monitoring.ingestion.repository.UploadHistoryRepository;
+import org.springframework.jdbc.core.JdbcTemplate;
 import java.util.Arrays;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
@@ -35,7 +36,8 @@ public class SecurityConfig {
                                                    LicenseGuardFilter licenseGuardFilter,
                                                    RoleAuthorizationService authorization,
                                                    UserRepository users,
-                                                   UploadHistoryRepository uploads) throws Exception {
+                                                   UploadHistoryRepository uploads,
+                                                   JdbcTemplate jdbcTemplate) throws Exception {
         return http
                 .csrf(AbstractHttpConfigurer::disable)
                 .cors(Customizer.withDefaults())
@@ -55,13 +57,11 @@ public class SecurityConfig {
                                 "/api/v1/sites/**",
                                 "/upload/**",
                                 "/api/v1/upload/**",
-                                "/setting/getsettings",
-                                "/api/v1/setting/getsettings",
                                 "/companies",
                                 "/api/v1/companies").permitAll()
                         .anyRequest().authenticated())
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
-                .addFilterAfter(new KpiFileAccessFilter(authorization, users, uploads), JwtAuthenticationFilter.class)
+                .addFilterAfter(new KpiFileAccessFilter(authorization, users, uploads, jdbcTemplate), JwtAuthenticationFilter.class)
                 .addFilterAfter(licenseGuardFilter, JwtAuthenticationFilter.class)
                 .build();
     }

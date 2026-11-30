@@ -2,6 +2,7 @@ package com.network.monitoring.identity.security;
 
 import com.auth0.jwt.interfaces.DecodedJWT;
 import com.network.monitoring.identity.service.SessionService;
+import com.network.monitoring.identity.repository.UserRepository;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -18,10 +19,12 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     private final JwtService jwtService;
     private final SessionService sessionService;
+    private final UserRepository users;
 
-    public JwtAuthenticationFilter(JwtService jwtService, SessionService sessionService) {
+    public JwtAuthenticationFilter(JwtService jwtService, SessionService sessionService, UserRepository users) {
         this.jwtService = jwtService;
         this.sessionService = sessionService;
+        this.users = users;
     }
 
     @Override
@@ -52,8 +55,6 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 || path.startsWith("/api/v1/sites")
                 || path.startsWith("/upload")
                 || path.startsWith("/api/v1/upload")
-                || path.equals("/setting/getsettings")
-                || path.equals("/api/v1/setting/getsettings")
                 || path.equals("/companies")
                 || path.equals("/api/v1/companies");
     }
@@ -86,6 +87,15 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
 
         Long userId = decoded.getClaim("userId").asLong();
+        var user = userId == null ? null : users.findById(userId).orElse(null);
+        String role = user == null || user.getRole() == null ? "" : user.getRole().trim();
+        if (user == null || !"ACTIVE".equalsIgnoreCase(user.getStatus())
+                || !("SUPER_ADMIN".equalsIgnoreCase(role) || "ADMIN".equalsIgnoreCase(role) || "USER".equalsIgnoreCase(role))) {
+            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+            response.setContentType("application/json");
+            response.getWriter().write("{\"message\":\"Account inactive or role unassigned\"}");
+            return;
+        }
         request.setAttribute("userId", userId);
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken(userId, null, List.of())

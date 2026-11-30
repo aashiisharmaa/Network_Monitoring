@@ -15,6 +15,7 @@ import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.test.util.ReflectionTestUtils;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class BackgroundJobRecoveryMysqlTest {
     @TempDir Path directory;
@@ -45,7 +46,12 @@ class BackgroundJobRecoveryMysqlTest {
                         i + 1, states[i], staged.toString());
                 jdbc.update("INSERT INTO recommendation_jobs (id,status,progressPercent,updatedAt) VALUES (?,?,15,NOW())", i + 1, states[i]);
             }
-            var uploads = new UploadJobService(jdbc, null, mock(ObjectProvider.class), directory.toString(), 30);
+            var authorization = mock(com.network.monitoring.identity.service.RoleAuthorizationService.class);
+            var users = mock(com.network.monitoring.identity.repository.UserRepository.class);
+            var admin = new com.network.monitoring.identity.entity.User(); admin.setId(1L); admin.setRole("SUPER_ADMIN"); admin.setStatus("ACTIVE");
+            when(authorization.currentUserId()).thenReturn(1L);
+            when(users.findById(1L)).thenReturn(java.util.Optional.of(admin));
+            var uploads = new UploadJobService(jdbc, null, mock(ObjectProvider.class), authorization, users, directory.toString(), 30);
             var rca = new RecommendationJobService(jdbc, null, mock(ObjectProvider.class));
             uploads.recoverInterruptedJobs();
             rca.recoverInterruptedJobs();

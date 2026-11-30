@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "reports/performance/project-review-2026-11-18"
 OUTPUT.mkdir(parents=True, exist_ok=True)
 calls = []
+threshold_updates = []
 BASE_URL = os.environ.get("PORTAL_TEST_BASE_URL", "http://localhost:4173").rstrip("/")
 
 def api(route):
@@ -19,9 +20,10 @@ def api(route):
         route.fulfill(status=204, headers=headers)
         return
     calls.append(path)
+    if path == 'setting/updateSetting': threshold_updates.append(request.url)
     data = {}
     if path == "health": data = {"status": "UP", "timestamp": "2026-11-10T08:00:00Z"}
-    elif path == "upload/uploads/history": data = [{"id": 500, "fileName": "Synthetic daily KPI", "remarks": "[kpi]", "createdAt": "2026-11-10T01:00:00Z"}]
+    elif path == "upload/uploads/history": data = [{"id": 500, "fileName": "Synthetic daily KPI", "remarks": "[kpi]", "createdAt": "2026-11-10T01:00:00Z"}, {"id": 501, "fileName": "Synthetic alternate KPI", "remarks": "[kpi]", "createdAt": "2026-11-10T01:00:00Z"}]
     elif path == "dashboard/stats": data = {"totalCells": 120, "totalSites": 40, "totalBands": 3, "totalTech": 2, "totalSectors": 120}
     elif path == "dashboard/stats/performance": data = {"averages": {"rrcSuccessRate": 90}, "peaks": {}}
     elif path == "setting/getsettings": data = {"RRC_Establishment_Success_Rate": 95, "rrcSuccessRate": 95, "thresholdOperators": {"rrcSuccessRate": ">="}}
@@ -47,6 +49,21 @@ with sync_playwright() as p:
     expect(page.locator(".portal-inventory-grid")).to_have_css("display", "grid")
     assert page.locator(".portal-inventory-card").count() >= 5, "Inventory cards are missing"
     expect(page.get_by_text("Service online", exact=True)).to_be_visible()
+    page.wait_for_timeout(1500)
+    assert not threshold_updates, 'Initial threshold loading must not write settings'
+    page.get_by_role('button', name='Set Thresholds', exact=True).click()
+    threshold_input = page.locator('input[type="number"]').first
+    expect(threshold_input).to_be_visible()
+    threshold_input.fill('93')
+    for _ in range(30):
+        if threshold_updates: break
+        page.wait_for_timeout(100)
+    assert threshold_updates and 'fileId=500' in threshold_updates[-1], 'An admin edit should save to the selected file'
+    page.get_by_role('button', name='Hide Thresholds', exact=True).click()
+    writes_before_scope_change = len(threshold_updates)
+    page.get_by_label('KPI file scope', exact=True).select_option('501')
+    page.wait_for_timeout(1500)
+    assert len(threshold_updates) == writes_before_scope_change, 'Changing scope must not write the previous file settings'
     expect(page.get_by_role("link", name="Daily Reports", exact=True)).to_have_attribute("href", "/reports")
     expect(page.get_by_role("link", name="Worst Cell Analysis", exact=True)).to_be_visible()
     page.screenshot(path=str(OUTPUT / "portal-design-dashboard-desktop.png"))
@@ -97,6 +114,7 @@ with sync_playwright() as p:
     client.route("http://localhost:3001/**", api)
     client_page = client.new_page()
     client_page.goto(BASE_URL + "/")
+    expect(client_page.get_by_role('button', name='Set Thresholds', exact=True)).to_be_disabled()
     expect(client_page.get_by_role("link", name="Daily Reports", exact=True)).to_be_visible()
     expect(client_page.get_by_role("link", name="Admin Management", exact=True)).to_have_count(0)
     # Worst-cell analysis is a shared analysis route in the current application;

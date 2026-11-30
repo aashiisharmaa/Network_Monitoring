@@ -33,14 +33,15 @@ public class AlarmWorkflowController {
     private Map<String, Object> ok(Object value) { return Map.of("success", true, "data", value); }
     @PostMapping(value = "/feeds/{feedId}/imports", consumes = "multipart/form-data")
     public ResponseEntity<?> submit(@PathVariable("companyId") long company, @PathVariable("feedId") long feed,
-            @RequestParam("snapshotAt") String at, @RequestParam("file") MultipartFile file) {
-        return ResponseEntity.accepted().body(ok(service.submit(company, feed, at, file)));
+            @RequestParam("snapshotAt") String at, @RequestParam("file") MultipartFile file,
+            @RequestParam(value="identityMode", required=false) String identityMode) {
+        return ResponseEntity.accepted().body(ok(service.submit(company, feed, at, file, identityMode)));
     }
     @GetMapping("/imports") public Map<String, Object> runs(@PathVariable("companyId") long company,
             @RequestParam(value = "limit", defaultValue = "50") int limit) { return ok(service.runs(company, limit)); }
     @GetMapping("/imports/{id}") public Map<String, Object> run(@PathVariable("companyId") long company, @PathVariable("id") long id) { return ok(service.run(company, id)); }
     @PostMapping("/imports/{id}/retry") public Map<String, Object> retry(@PathVariable("companyId") long company, @PathVariable("id") long id) { return ok(service.retry(company, id)); }
-    @PostMapping(value="/imports/{id}/replace",consumes="multipart/form-data") public ResponseEntity<?> replace(@PathVariable("companyId") long company,@PathVariable("id") long id,@RequestParam("file") MultipartFile file) {return ResponseEntity.accepted().body(ok(service.replace(company,id,file)));}
+    @PostMapping(value="/imports/{id}/replace",consumes="multipart/form-data") public ResponseEntity<?> replace(@PathVariable("companyId") long company,@PathVariable("id") long id,@RequestParam("file") MultipartFile file,@RequestParam(value="identityMode",required=false) String identityMode) {return ResponseEntity.accepted().body(ok(service.replace(company,id,file,identityMode)));}
     @GetMapping("/imports/{id}/observations") public Map<String, Object> observations(@PathVariable("companyId") long company, @PathVariable("id") long id,
             @RequestParam(value = "afterId", defaultValue = "0") long after, @RequestParam(value = "limit", defaultValue = "100") int limit) { return ok(service.observations(company, id, after, limit)); }
     @GetMapping("/dashboard") public Map<String, Object> dashboard(@PathVariable("companyId") long company,

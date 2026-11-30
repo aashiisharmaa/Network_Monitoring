@@ -52,4 +52,12 @@ class AuthServiceTest {
         assertTrue(captured.getValue().getExpiresAt().isAfter(captured.getValue().getCreatedAt()));
         auth.logout(result.token());verify(sessionService).deleteByToken(result.token());
     }
+    @Test void unassignedRoleAndInactiveStatusCannotLogin() {
+        var user=new User();user.setId(10L);user.setPassword(passwords.encode("TestOnly@123"));user.setRole(null);user.setStatus("ACTIVE");
+        when(users.findByEmail("missing@example.test")).thenReturn(Optional.of(user));
+        assertThrows(IllegalArgumentException.class,()->auth.login("missing@example.test","TestOnly@123"));
+        user.setRole("USER");user.setStatus(null);
+        assertThrows(IllegalArgumentException.class,()->auth.login("missing@example.test","TestOnly@123"));
+        verifyNoInteractions(sessions);
+    }
 }

@@ -73,14 +73,16 @@ public class AuthService {
             throw new IllegalArgumentException("Invalid Credentials");
         }
 
+        String role = user.getRole() == null ? "" : user.getRole().trim();
+        if (!"ACTIVE".equalsIgnoreCase(user.getStatus())
+                || !("SUPER_ADMIN".equalsIgnoreCase(role) || "ADMIN".equalsIgnoreCase(role) || "USER".equalsIgnoreCase(role))) {
+            throw new IllegalArgumentException("User account is inactive or not assigned a role.");
+        }
+
         if (legacyPasswordMatch) {
             user.setPassword(passwordEncoder.encode(password));
             userRepository.save(user);
         }
-        if (user.getStatus() != null && "BLOCKED".equalsIgnoreCase(user.getStatus())) {
-            throw new IllegalArgumentException("User is blocked.");
-        }
-
         return createSessionAndRespond(user);
     }
 
